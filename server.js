@@ -5995,67 +5995,7 @@ const query = `
 
 // Проверка остатка на сервере обязательна даже при обходе интерфейса.
 async function validateLzkInvoiceBalances_(db, ids, amounts) {
-  const q = await db.query(`      WITH requested AS (SELECT unnest($1::text[]) AS id_zlzk),
-      costs AS (
-        SELECT s.idzlzk AS id_zlzk,
-               -- Точно как «Общая стоимость» в панели снабженца:
-               -- qty * unit_price, без стоимости доставки.
-               SUM((CASE WHEN COALESCE(trim(s.idplxk),'') <> ''
-                 THEN GREATEST(COALESCE(s.ordered_qty,0),0)
-                 ELSE GREATEST(COALESCE(r.fact_qty,0),0)
-               END) * COALESCE(s.unit_price,0))::numeric AS purchase_total
-        FROM lzk.supply s
-        JOIN lzk.requests r ON r.idzlzk=s.idzlzk
-        WHERE s.idzlzk=ANY($1::text[])
-          AND (
-            (COALESCE(trim(s.idplxk),'')<>'' )
-            OR (COALESCE(trim(s.idplxk),'')='' AND NOT EXISTS (
-              SELECT 1 FROM lzk.supply c
-              WHERE c.idzlzk=s.idzlzk AND COALESCE(trim(c.idplxk),'')<>''
-            ))
-          )
-        GROUP BY s.idzlzk
-      ),
-      basis AS (
-        SELECT b.id_ft,b.id_zlzk,COALESCE(b.amount,0)::numeric AS amount,
-               NULLIF(f.sum_ft,0)::numeric AS ft_total
-        FROM public.ft_lzk_basis b JOIN public.ft f ON f.id_ft=b.id_ft
-        WHERE b.id_zlzk=ANY($1::text[])
-      ),
-      -- Берём актуальную строку на каждую ZFT, исключая обнулённые.
-      zft_current AS (
-        SELECT DISTINCT ON (z.id_ft,z.id_zvk)
-               z.id_ft,z.id_zvk,z.to_pay,z.request_flag,z.id AS row_id,
-               p.is_paid,p.registry_flag
-        FROM public.zvk z
-        LEFT JOIN public.zvk_pay p ON p.zvk_row_id=z.id
-        ORDER BY z.id_ft,z.id_zvk,z.zvk_date DESC NULLS LAST,z.id DESC
-      ),
-      paid_ft AS (
-        SELECT id_ft,SUM(GREATEST(COALESCE(to_pay,0),0))::numeric AS paid_total
-        FROM zft_current
-        WHERE is_paid='Да' AND COALESCE(request_flag,'')<>'Обнуление'
-          AND COALESCE(registry_flag,'')<>'Обнуление'
-        GROUP BY id_ft
-      ),
-      aggregated AS (
-        SELECT b.id_zlzk,
-               SUM(b.amount)::numeric AS invoiced,
-               SUM(b.amount * LEAST(COALESCE(p.paid_total,0),COALESCE(b.ft_total,0)) / b.ft_total)
-                 FILTER (WHERE b.ft_total>0)::numeric AS paid
-        FROM basis b LEFT JOIN paid_ft p ON p.id_ft=b.id_ft
-        GROUP BY b.id_zlzk
-      )
-      SELECT r.id_zlzk,
-             COALESCE(c.purchase_total,0)::numeric AS purchase_total,
-             COALESCE(a.invoiced,0)::numeric AS invoiced,
-             ROUND(COALESCE(a.paid,0),2)::numeric AS paid,
-             ROUND(COALESCE(c.purchase_total,0)-COALESCE(a.paid,0),2)::numeric AS balance,
-             ROUND(COALESCE(c.purchase_total,0)-COALESCE(a.invoiced,0),2)::numeric AS available_to_invoice,
-             (c.id_zlzk IS NOT NULL) AS has_purchase_cost
-      FROM requested r LEFT JOIN costs c ON c.id_zlzk=r.id_zlzk
-      LEFT JOIN aggregated a ON a.id_zlzk=r.id_zlzk
-      ORDER BY r.id_zlzk`, [ids]);
+  const q = await getLzkBalancesWithPrevious_(db, ids);
   for (const row of q.rows) {
     const id=String(row.id_zlzk);
     const requested=Math.round(Number(amounts.get(id))*100);
@@ -6432,12 +6372,10 @@ app.get('/zft-zlzk-options', async (req,res) => {
                MAX(r.unit) AS unit,
                MAX(COALESCE(r.fact_qty,0))::numeric AS approved_qty,
                MAX(COALESCE(s.supplier_name,'')) AS supplier_name,
-               SUM((CASE WHEN COALESCE(trim(s.idplxk),'') <> ''
-                    THEN GREATEST(COALESCE(s.ordered_qty,0),0)
-                    ELSE GREATEST(COALESCE(r.fact_qty,0),0)
-                  END) * COALESCE(s.unit_price,0))::numeric AS purchase_total
+               MAX(COALESCE(r.fact_qty,0))*MAX(COALESCE(lim.price_without_vat,0)) AS purchase_total
         FROM lzk.requests r
         LEFT JOIN lzk.supply s ON s.idzlzk=r.idzlzk
+        LEFT JOIN lzk.limits lim ON lim.idlzk=r.idlzk
         WHERE lower(trim(COALESCE(r.pto_status,''))) IN ('согласован','согласовано')
           AND (
             s.idzlzk IS NULL OR COALESCE(trim(s.idplxk),'')<>'' OR
@@ -6467,9 +6405,10 @@ app.get('/zft-zlzk-options', async (req,res) => {
              COALESCE(al.pending_qty,0)::numeric AS pending_qty,
              COALESCE(al.pending_amount,0)::numeric AS pending_amount,
              GREATEST(ap.approved_qty-COALESCE(al.paid_qty,0)-COALESCE(al.pending_qty,0),0)::numeric AS remaining_qty,
-             GREATEST(COALESCE(ap.purchase_total,0)-COALESCE(al.paid_amount,0)-COALESCE(al.pending_amount,0),0)::numeric AS remaining_amount
+             GREATEST(COALESCE(ap.purchase_total,0)-COALESCE(pp.amount,0)-COALESCE(al.paid_amount,0)-COALESCE(al.pending_amount,0),0)::numeric AS remaining_amount
       FROM approved ap
       LEFT JOIN alloc al ON al.id_zlzk=ap.id_zlzk
+      LEFT JOIN lzk.previous_payments pp ON pp.idzlzk=ap.id_zlzk
       ORDER BY ap.id_zlzk`, [currentRowId]);
     return res.json({success:true,rows:q.rows});
   } catch(e) {
@@ -6569,15 +6508,9 @@ app.post('/zft-zlzk-allocation/save', async (req,res) => {
 // Оплаты частичных ZFT распределяются ПРОПОРЦИОНАЛЬНО суммам FT BASIS.
 // Не считать начисления оплатой: статус должен быть is_paid='Да'.
 // =====================================================
-app.get('/ft-lzk-balances', async (req,res) => {
-  try {
-    const actor = await getAuthenticatedFtUser(req);
-    if (!actor) return res.status(401).json({success:false,error:'AUTH_REQUIRED'});
-    const ids = String(req.query.ids||'').split(',').map(x=>x.trim().toUpperCase()).filter(Boolean);
-    if (!ids.length || ids.length>100 || ids.some(x=>!/^ZLZK\d+$/i.test(x))) {
-      return res.status(400).json({success:false,error:'INVALID_ZLZK_IDS'});
-    }
-    const q = await pool.query(`
+
+async function getLzkBalancesWithPrevious_(db, ids) {
+    return db.query(`
       WITH requested AS (SELECT unnest($1::text[]) AS id_zlzk),
       costs AS (
         SELECT
@@ -6644,20 +6577,47 @@ app.get('/ft-lzk-balances', async (req,res) => {
              COALESCE(c.approved_qty,0)::numeric AS approved_qty,
              COALESCE(c.purchase_total,0)::numeric AS purchase_total,
              CASE WHEN ra.id_zlzk IS NOT NULL THEN 0 ELSE COALESCE(l.invoiced,0) END::numeric AS invoiced,
+             COALESCE(pp.amount,0)::numeric AS paid_previous,
              ROUND(COALESCE(ra.paid,l.paid,0),2)::numeric AS paid,
              ROUND(COALESCE(ra.pending,0),2)::numeric AS pending,
              COALESCE(ra.paid_qty,0)::numeric AS paid_qty,
              COALESCE(ra.pending_qty,0)::numeric AS pending_qty,
              GREATEST(COALESCE(c.approved_qty,0)-COALESCE(ra.paid_qty,0)-COALESCE(ra.pending_qty,0),0)::numeric AS remaining_qty,
-             ROUND(COALESCE(c.purchase_total,0)-COALESCE(ra.paid,l.paid,0)-COALESCE(ra.pending,0),2)::numeric AS balance,
-             ROUND(GREATEST(COALESCE(c.purchase_total,0)-CASE WHEN ra.id_zlzk IS NOT NULL THEN COALESCE(ra.paid,0)+COALESCE(ra.pending,0) ELSE COALESCE(l.invoiced,0) END,0),2)::numeric AS available_to_invoice,
+             ROUND(COALESCE(c.purchase_total,0)-COALESCE(pp.amount,0)-COALESCE(ra.paid,l.paid,0)-COALESCE(ra.pending,0),2)::numeric AS balance,
+             ROUND(GREATEST(COALESCE(c.purchase_total,0)-COALESCE(pp.amount,0)-CASE WHEN ra.id_zlzk IS NOT NULL THEN COALESCE(ra.paid,0)+COALESCE(ra.pending,0) ELSE COALESCE(l.invoiced,0) END,0),2)::numeric AS available_to_invoice,
              (c.id_zlzk IS NOT NULL) AS has_purchase_cost,
              CASE WHEN ra.id_zlzk IS NOT NULL THEN 'zft_zlzk_allocation' ELSE 'legacy_ft_basis' END AS allocation_mode
       FROM requested r
       LEFT JOIN costs c ON c.id_zlzk=r.id_zlzk
       LEFT JOIN real_alloc ra ON ra.id_zlzk=r.id_zlzk
       LEFT JOIN legacy l ON l.id_zlzk=r.id_zlzk
+      LEFT JOIN lzk.previous_payments pp ON pp.idzlzk=r.id_zlzk
       ORDER BY r.id_zlzk`,[ids]);
+}
+app.post('/lzk/previous-payment', async (req,res) => {
+  try {
+    const actor=await getAuthenticatedFtUser(req);
+    if(!actor) return res.status(401).json({success:false,error:'AUTH_REQUIRED'});
+    if(!['z_karlygash','r_gulnur'].includes(String(actor.login).trim().toLowerCase())) return res.status(403).json({success:false,error:'ACCESS_DENIED'});
+    const id=String(req.body?.idzlzk||'').trim().toUpperCase();
+    const raw=String(req.body?.amount??'').trim().replace(',','.');
+    if(!/^ZLZK\d+$/.test(id)||!/^\d{1,16}(\.\d{1,2})?$/.test(raw)) return res.status(400).json({success:false,error:'Некорректная сумма (неотрицательная, до двух знаков после запятой)'});
+    const q=await pool.query(`INSERT INTO lzk.previous_payments(idzlzk,amount,updated_by)
+      SELECT $1,$2::numeric,$3 WHERE EXISTS(SELECT 1 FROM lzk.requests WHERE idzlzk=$1)
+      ON CONFLICT(idzlzk) DO UPDATE SET amount=EXCLUDED.amount,updated_by=EXCLUDED.updated_by,updated_at=now() RETURNING idzlzk`,[id,raw,actor.login]);
+    if(!q.rowCount) return res.status(404).json({success:false,error:'ZLZK_NOT_FOUND'});
+    res.json({success:true});
+  }catch(e){console.error('previous-payment',e);res.status(500).json({success:false,error:e.message});}
+});
+app.get('/ft-lzk-balances', async (req,res) => {
+  try {
+    const actor = await getAuthenticatedFtUser(req);
+    if (!actor) return res.status(401).json({success:false,error:'AUTH_REQUIRED'});
+    const ids = String(req.query.ids||'').split(',').map(x=>x.trim().toUpperCase()).filter(Boolean);
+    if (!ids.length || ids.length>100 || ids.some(x=>!/^ZLZK\d+$/i.test(x))) {
+      return res.status(400).json({success:false,error:'INVALID_ZLZK_IDS'});
+    }
+    const q = await getLzkBalancesWithPrevious_(pool, ids);
     res.json({success:true,rows:q.rows,allocation_mode:'zft_zlzk_with_legacy_ft_basis_fallback'});
   } catch(e) {
     console.error('ft-lzk-balances error',e);
