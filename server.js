@@ -5995,17 +5995,17 @@ const query = `
 
 
 // Проверка остатка на сервере обязательна даже при обходе интерфейса.
-async function validateLzkInvoiceBalances_(db, ids, amounts) {
-  const q = await getLzkBalancesWithPrevious_(db, ids);
-  for (const row of q.rows) {
-    const id=String(row.id_zlzk);
-    const requested=Math.round(Number(amounts.get(id))*100);
-    const balance=Math.round(Number(row.balance)*100);
-    if(!row.has_purchase_cost || !Number.isFinite(balance) || balance<=0) {
-      const e=new Error('ZLZK_NO_POSITIVE_BALANCE: '+id);e.httpStatus=409;throw e;
-    }
-    if(requested>balance){
-      const e=new Error('ZLZK_AMOUNT_EXCEEDS_BALANCE: '+id);e.httpStatus=409;throw e;
+async function validateLzkInvoiceBalances_(db, ids, quantities) {
+  const q=await getSupplierPaymentQuantities_(db,ids);
+  const approved=await db.query('SELECT idzlzk,fact_qty FROM lzk.requests WHERE idzlzk=ANY($1::text[])',[ids]);
+  const plan=new Map(approved.rows.map(r=>[r.idzlzk,r.fact_qty]));
+  const byId=new Map(q.rows.map(r=>[r.id_zlzk,r]));
+  for(const id of ids){
+    const r=byId.get(id);
+    const v=r?[plan.get(id),r.supplier_previous_qty??0,r.supplier_paid_qty,r.supplier_pending_qty]:[];
+    const remaining=v.length===4&&v.every(x=>x!=null&&String(x).trim()!==''&&Number.isFinite(Number(x)))?Number((Number(v[0])-Number(v[1])-Number(v[2])-Number(v[3])).toFixed(6)):null;
+    if(remaining===null||remaining<=0||Number(quantities.get(id))>remaining){
+      const e=new Error(id+': количество превышает доступный остаток ('+(remaining??'неизвестен')+')');e.httpStatus=409;throw e;
     }
   }
 }
@@ -6081,11 +6081,15 @@ app.post("/save-ft", async (req, res) => {
       return res.status(400).json({ success:false, error:"Invalid or duplicate idzlzk_ids" });
     }
     let lzkAmountById=new Map();
+    const lzkQtyById=new Map();
     if(origin==='LZK'){
       if(!Array.isArray(idzlzk_amounts)||idzlzk_amounts.length!==lzkIds.length)return res.status(400).json({success:false,error:'ZLZK_AMOUNTS_REQUIRED'});
       for(const x of idzlzk_amounts){
         const id=String(x?.id_zlzk||'').trim();const value=String(x?.amount??'').trim();
         if(!/^\d+(?:\.\d{1,2})?$/.test(value)||!lzkIds.includes(id)||lzkAmountById.has(id)||Number(value)<=0)return res.status(400).json({success:false,error:'INVALID_ZLZK_AMOUNT'});
+        const qty=String(x?.qty??'').trim().replace(',','.');
+        if(!/^\d{1,14}(?:\.\d{1,6})?$/.test(qty)||!Number.isFinite(Number(qty))||Number(qty)<=0)return res.status(400).json({success:false,error:'INVALID_ZLZK_QTY: '+id});
+        lzkQtyById.set(id,qty);
         lzkAmountById.set(id,value);
       }
     }
@@ -6153,7 +6157,7 @@ app.post("/save-ft", async (req, res) => {
       for(const id of [...lzkIds].sort()){
         await client.query('SELECT pg_advisory_xact_lock(hashtext($1))',['ft-lzk:'+id]);
       }
-      await validateLzkInvoiceBalances_(client,lzkIds,lzkAmountById);
+      await validateLzkInvoiceBalances_(client,lzkIds,lzkQtyById);
     }
 
     // Первая проверка идемпотентности:
@@ -6239,8 +6243,8 @@ app.post("/save-ft", async (req, res) => {
     // Первоначальное основание FT (не фактическое распределение будущих ZFT).
     for (const id_zlzk of lzkIds) {
       await client.query(
-        `INSERT INTO public.ft_lzk_basis (id_ft, id_zlzk, amount) VALUES ($1, $2, $3)`,
-        [id_ft, id_zlzk, lzkAmountById.get(id_zlzk)]
+        `INSERT INTO public.ft_lzk_basis (id_ft, id_zlzk, amount, qty) VALUES ($1, $2, $3, $4)`,
+        [id_ft, id_zlzk, lzkAmountById.get(id_zlzk), lzkQtyById.get(id_zlzk)]
       );
     }
 
