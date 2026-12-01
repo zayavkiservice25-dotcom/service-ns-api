@@ -6601,11 +6601,14 @@ app.post('/lzk/previous-payment', async (req,res) => {
     if(!actor) return res.status(401).json({success:false,error:'AUTH_REQUIRED'});
     if(!['z_karlygash','r_gulnur'].includes(String(actor.login).trim().toLowerCase())) return res.status(403).json({success:false,error:'ACCESS_DENIED'});
     const id=String(req.body?.idzlzk||'').trim().toUpperCase();
-    const raw=String(req.body?.amount??'').trim().replace(',','.');
-    if(!/^ZLZK\d+$/.test(id)||!/^\d{1,16}(\.\d{1,2})?$/.test(raw)) return res.status(400).json({success:false,error:'Некорректная сумма (неотрицательная, до двух знаков после запятой)'});
-    const q=await pool.query(`INSERT INTO lzk.previous_payments(idzlzk,amount,updated_by)
-      SELECT $1,$2::numeric,$3 WHERE EXISTS(SELECT 1 FROM lzk.requests WHERE idzlzk=$1)
-      ON CONFLICT(idzlzk) DO UPDATE SET amount=EXCLUDED.amount,updated_by=EXCLUDED.updated_by,updated_at=now() RETURNING idzlzk`,[id,raw,actor.login]);
+    const isQty=req.body?.qty !== undefined;
+    const field=isQty?'qty':'amount';
+    const raw=String(req.body?.[field]??'').trim().replace(',','.');
+    const valid=isQty?/^\d{1,14}(\.\d{1,6})?$/:/^\d{1,16}(\.\d{1,2})?$/;
+    if(!/^ZLZK\d+$/.test(id)||!valid.test(raw)) return res.status(400).json({success:false,error:'Некорректное значение'});
+    const q=await pool.query(`INSERT INTO lzk.previous_payments(idzlzk,amount,qty,updated_by)
+      SELECT $1,${isQty?'0':'$2::numeric'},${isQty?'$2::numeric':'NULL::numeric'},$3 WHERE EXISTS(SELECT 1 FROM lzk.requests WHERE idzlzk=$1)
+      ON CONFLICT(idzlzk) DO UPDATE SET ${field}=EXCLUDED.${field},updated_by=EXCLUDED.updated_by,updated_at=now() RETURNING idzlzk`,[id,raw,actor.login]);
     if(!q.rowCount) return res.status(404).json({success:false,error:'ZLZK_NOT_FOUND'});
     res.json({success:true});
   }catch(e){console.error('previous-payment',e);res.status(500).json({success:false,error:e.message});}
@@ -6652,9 +6655,10 @@ async function getSupplierPaymentQuantities_(db, ids) {
     SELECT r.id_zlzk,
       CASE WHEN a.id_zlzk IS NULL THEN 0 ELSE ROUND(a.paid_qty,6) END AS supplier_paid_qty,
       CASE WHEN a.id_zlzk IS NULL THEN 0 ELSE ROUND(a.pending_qty,6) END AS supplier_pending_qty,
-      CASE WHEN req.idzlzk IS NULL OR COALESCE(pp.amount,0)>0 THEN NULL
-        WHEN a.id_zlzk IS NULL THEN req.fact_qty
-        ELSE ROUND(req.fact_qty-a.paid_qty-a.pending_qty,6) END AS supplier_remaining_qty
+      CASE WHEN pp.qty IS NOT NULL THEN pp.qty WHEN COALESCE(pp.amount,0)=0 THEN 0 ELSE NULL END AS supplier_previous_qty,
+      CASE WHEN req.idzlzk IS NULL OR (pp.qty IS NULL AND COALESCE(pp.amount,0)>0) THEN NULL
+        WHEN a.id_zlzk IS NULL THEN ROUND(req.fact_qty-COALESCE(pp.qty,0),6)
+        ELSE ROUND(req.fact_qty-COALESCE(pp.qty,0)-a.paid_qty-a.pending_qty,6) END AS supplier_remaining_qty
     FROM requested r LEFT JOIN lzk.requests req ON req.idzlzk=r.id_zlzk
     LEFT JOIN agg a ON a.id_zlzk=r.id_zlzk
     LEFT JOIN lzk.previous_payments pp ON pp.idzlzk=r.id_zlzk
