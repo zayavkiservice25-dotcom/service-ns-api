@@ -11639,21 +11639,6 @@ app.get("/lzk/materials", async (req, res) => {
 app.get("/lzk/limits", async (req, res) => {
   try {
     const q = await pool.query(`
-      WITH payment_by_lzk AS (
-        SELECT
-          r.idlzk,
-          SUM(CASE WHEN p.is_paid='Да' THEN a.qty ELSE 0 END)::numeric AS payment_paid_qty,
-          SUM(CASE WHEN p.is_paid='Да' THEN a.amount ELSE 0 END)::numeric AS payment_paid_amount,
-          SUM(CASE WHEN COALESCE(p.is_paid,'')<>'Да' AND COALESCE(z.request_flag,'')='Да' THEN a.qty ELSE 0 END)::numeric AS payment_pending_qty,
-          SUM(CASE WHEN COALESCE(p.is_paid,'')<>'Да' AND COALESCE(z.request_flag,'')='Да' THEN a.amount ELSE 0 END)::numeric AS payment_pending_amount
-        FROM public.zft_zlzk_allocation a
-        JOIN public.zvk z ON z.id=a.zvk_row_id
-        LEFT JOIN public.zvk_pay p ON p.zvk_row_id=z.id
-        JOIN lzk.requests r ON r.idzlzk=a.id_zlzk
-        WHERE COALESCE(z.request_flag,'')<>'Обнуление'
-          AND COALESCE(p.registry_flag,'')<>'Обнуление'
-        GROUP BY r.idlzk
-      )
       SELECT
         l.idlzk,
         l.object_name AS object,
@@ -11668,10 +11653,6 @@ app.get("/lzk/limits", async (req, res) => {
         COALESCE(l.note, '') AS note,
         COALESCE(l.created_by, '') AS created_by,
         l.created_at,
-        COALESCE(pb.payment_paid_qty,0) AS payment_paid_qty,
-        COALESCE(pb.payment_paid_amount,0) AS payment_paid_amount,
-        COALESCE(pb.payment_pending_qty,0) AS payment_pending_qty,
-        COALESCE(pb.payment_pending_amount,0) AS payment_pending_amount,
 
         COALESCE(
           SUM(
@@ -11701,8 +11682,6 @@ app.get("/lzk/limits", async (req, res) => {
 
       LEFT JOIN lzk.requests r
         ON r.idlzk = l.idlzk
-      LEFT JOIN payment_by_lzk pb
-        ON pb.idlzk = l.idlzk
 
       GROUP BY
         l.idlzk,
@@ -11717,34 +11696,49 @@ app.get("/lzk/limits", async (req, res) => {
         l.fact_received,
         l.note,
         l.created_by,
-        l.created_at,
-        pb.payment_paid_qty,
-        pb.payment_paid_amount,
-        pb.payment_pending_qty,
-        pb.payment_pending_amount
+        l.created_at
 
       ORDER BY
         regexp_replace(l.idlzk, '\\D', '', 'g')::bigint ASC
     `);
 
-    const rows = q.rows.map(row => {
-      const plan = Number(row.plan || 0);
-      const approvedWithoutLzk = Number(row.fact_received || 0);
-      const approved = Number(row.fact_approved || 0);
-      const pending = Number(row.fact_not_approved || 0);
-
-      const paymentPaidQty = Number(row.payment_paid_qty || 0);
-      const paymentPaidAmount = Number(row.payment_paid_amount || 0);
-      const paymentPendingQty = Number(row.payment_pending_qty || 0);
-      const paymentPendingAmount = Number(row.payment_pending_amount || 0);
-      const limitAmount = Number(row.amount_sum || 0);
-
-      return {
-        ...row,
-        difference: plan - approvedWithoutLzk - approved,
-        difference2: plan - approvedWithoutLzk - approved - pending,
-        payment_remaining_qty: plan - paymentPaidQty - paymentPendingQty,
-        payment_remaining_amount: limitAmount - paymentPaidAmount - paymentPendingAmount
+    // Единый источник с Панелью снабженца. Каждая ЗЛЗК учитывается один раз.
+    const links = await pool.query(`SELECT DISTINCT idlzk, idzlzk FROM lzk.requests
+      WHERE idlzk IS NOT NULL AND idzlzk IS NOT NULL`);
+    const ids = [...new Set(links.rows.map(r => r.idzlzk))];
+    const amounts = new Map(), quantities = new Map();
+    for (let i=0; i<ids.length; i+=500) {
+      const batch=ids.slice(i,i+500);
+      const [m,n]=await Promise.all([getLzkBalancesWithPrevious_(pool,batch),getSupplierPaymentQuantities_(pool,batch)]);
+      for(const r of m.rows) amounts.set(r.id_zlzk,r);
+      for(const r of n.rows) quantities.set(r.id_zlzk,r);
+    }
+    const totals=new Map();
+    for(const link of links.rows) {
+      const m=amounts.get(link.idzlzk), n=quantities.get(link.idzlzk);
+      const t=totals.get(link.idlzk)||{paidQty:0,paidAmount:0,pendingQty:0,pendingAmount:0,paidUnknown:false,pendingUnknown:false};
+      t.paidUnknown ||= !n || n.supplier_previous_qty==null || n.supplier_paid_qty==null;
+      t.pendingUnknown ||= !n || n.supplier_pending_qty==null;
+      t.paidQty+=Number(n?.supplier_previous_qty||0)+Number(n?.supplier_paid_qty||0);
+      t.paidAmount+=Number(m?.paid_previous||0)+Number(m?.paid||0);
+      t.pendingQty+=Number(n?.supplier_pending_qty||0);
+      t.pendingAmount+=Number(m?.pending||0);
+      totals.set(link.idlzk,t);
+    }
+    const rows=q.rows.map(row=>{
+      const plan=Number(row.plan||0), approvedWithoutLzk=Number(row.fact_received||0), approved=Number(row.fact_approved||0), pending=Number(row.fact_not_approved||0);
+      const t=totals.get(row.idlzk)||{paidQty:0,paidAmount:0,pendingQty:0,pendingAmount:0};
+      const paidQty=t.paidUnknown?null:Number(t.paidQty.toFixed(6));
+      const pendingQty=t.pendingUnknown?null:Number(t.pendingQty.toFixed(6));
+      return {...row,
+        difference:plan-approvedWithoutLzk-approved,
+        difference2:plan-approvedWithoutLzk-approved-pending,
+        payment_paid_qty:paidQty,
+        payment_paid_amount:Number(t.paidAmount.toFixed(2)),
+        payment_pending_qty:pendingQty,
+        payment_pending_amount:Number(t.pendingAmount.toFixed(2)),
+        payment_remaining_qty:paidQty==null||pendingQty==null?null:Number((plan-paidQty-pendingQty).toFixed(6)),
+        payment_remaining_amount:Number((Number(row.amount_sum||0)-t.paidAmount-t.pendingAmount).toFixed(2))
       };
     });
 
