@@ -3338,18 +3338,9 @@ async function ftZlzkRules() {
 }
 
 async function checkFtZlzkRows(db, ids, {idFt=null, clearing=false}={}) {
-  // Вызовы со строками выполняются в транзакции с той же блокировкой, что запись распределения.
-  if (ids.length) await db.query('SELECT id FROM public.zvk WHERE id=ANY($1::bigint[]) ORDER BY id FOR UPDATE',[ids]);
-  const {rows} = ids.length ? await db.query(`
-    SELECT z.id_zvk AS label,f.object,f.dds_article FROM public.zvk z JOIN public.ft f ON f.id_ft=z.id_ft
-    WHERE z.id=ANY($1::bigint[]) AND ($2 OR NOT EXISTS (
-      SELECT 1 FROM public.zft_zlzk_allocation a WHERE a.zvk_row_id=z.id AND a.amount>0))`,[ids,clearing])
-    : await db.query('SELECT id_ft AS label,object,dds_article FROM public.ft WHERE id_ft=$1',[idFt]);
-  if (!rows.length) return;
-  const rules = await ftZlzkRules();
-  const missing = rows.find(r => rules.objects.has(normalizeRequestDds(r.object)) &&
-                                  rules.articles.has(normalizeRequestDds(r.dds_article)));
-  if (missing) throw Object.assign(new Error(missing.label + ' — выберите хотя бы одну ЗЛЗК.'),{status:400});
+  if(ids.length) await db.query('SELECT id FROM public.zvk WHERE id=ANY($1::bigint[]) ORDER BY id FOR UPDATE',[ids]);
+  const {rows}=ids.length?await db.query(`SELECT z.id_zvk AS label FROM public.zvk z JOIN public.ft f ON f.id_ft=z.id_ft WHERE z.id=ANY($1::bigint[]) AND (f.source_type='LZK' OR EXISTS(SELECT 1 FROM public.ft_lzk_basis b WHERE b.id_ft=f.id_ft) OR EXISTS(SELECT 1 FROM public.zft_zlzk_allocation a WHERE a.zvk_row_id=z.id)) AND ($2 OR COALESCE(z.to_pay,0)<=0 OR NOT EXISTS(SELECT 1 FROM public.zft_zlzk_allocation a WHERE a.zvk_row_id=z.id) OR ABS(COALESCE((SELECT SUM(a.amount) FROM public.zft_zlzk_allocation a WHERE a.zvk_row_id=z.id),0)-COALESCE(z.to_pay,0))>0.005)`,[ids,clearing]):await db.query(`SELECT id_ft AS label FROM public.ft f WHERE id_ft=$1 AND (source_type='LZK' OR EXISTS(SELECT 1 FROM public.ft_lzk_basis b WHERE b.id_ft=f.id_ft))`,[idFt]);
+  if(rows.length)throw Object.assign(new Error(rows[0].label+' — заполните распределение ЗФТ по ЗЛЗК в карточке.'),{status:400});
 }
 
 app.post("/create-request", async (req, res) => {
@@ -4637,7 +4628,7 @@ const toPayNum = isNoRequest
         : Number(to_pay)
     );
 
-    if (Number.isNaN(toPayNum)) {
+    if (!Number.isFinite(toPayNum) || toPayNum < 0) {
       return res.status(400).json({ success:false, error:"to_pay must be number" });
     }
 
@@ -4677,8 +4668,8 @@ const toPayNum = isNoRequest
 
       // Серверная защита от превышения остатка.
       // Считаем по ВСЕЙ истории FT, а текущую редактируемую строку исключаем.
+      await saveZftAllocationAtomic(client,req,ft,rid,flag,toPayNum);
       if (flag === "Да") {
-        await checkFtZlzkRows(client,[rid]);
         const balance = await getFtAvailableAmount(client, ft, rid);
 
         if (!balance.exists) {
@@ -6348,78 +6339,22 @@ app.post("/save-ft", async (req, res) => {
 // =====================================================
 app.get('/zft-zlzk-options', async (req,res) => {
   try {
-    const actor = await getAuthenticatedFtUserOrLogin(req, req.query.login);
-    if (!actor) return res.status(401).json({success:false,error:'AUTH_REQUIRED'});
-    const currentRowId = Number(req.query.zvk_row_id || 0);
-    if (!currentRowId) return res.status(400).json({success:false,error:'INVALID_ZVK_ROW_ID'});
-
-    const ownerQ = await pool.query(`
-      SELECT f.input_name
-      FROM public.zvk z
-      JOIN public.ft f ON f.id_ft=z.id_ft
-      WHERE z.id=$1
-      LIMIT 1
-    `,[currentRowId]);
-    if(!ownerQ.rowCount) return res.status(404).json({success:false,error:'ZFT_ROW_NOT_FOUND'});
-    const ownerLogin=String(ownerQ.rows[0].input_name||'').trim().toLowerCase();
-    const actorLogin=String(actor.login||'').trim().toLowerCase();
-    const isSZhasulan = actorLogin === 's_zhasulan';
-    if(!isSZhasulan && (!ownerLogin || ownerLogin!==actorLogin)) {
-      return res.status(403).json({success:false,error:'ZLZK_ONLY_FT_AUTHOR'});
-    }
-
-    const q = await pool.query(`
-      WITH approved AS (
-        SELECT r.idzlzk AS id_zlzk,
-               MAX(r.idlzk) AS id_lzk,
-               MAX(r.object_name) AS object_name,
-               MAX(r.material_name) AS material_name,
-               MAX(r.unit) AS unit,
-               MAX(COALESCE(r.fact_qty,0))::numeric AS approved_qty,
-               MAX(COALESCE(s.supplier_name,'')) AS supplier_name,
-               MAX(COALESCE(r.fact_qty,0))*MAX(COALESCE(lim.price_without_vat,0)) AS purchase_total
-        FROM lzk.requests r
-        LEFT JOIN lzk.supply s ON s.idzlzk=r.idzlzk
-        LEFT JOIN lzk.limits lim ON lim.idlzk=r.idlzk
-        WHERE lower(trim(COALESCE(r.pto_status,''))) IN ('согласован','согласовано')
-          AND (
-            s.idzlzk IS NULL OR COALESCE(trim(s.idplxk),'')<>'' OR
-            (COALESCE(trim(s.idplxk),'')='' AND NOT EXISTS (
-              SELECT 1 FROM lzk.supply c WHERE c.idzlzk=r.idzlzk AND COALESCE(trim(c.idplxk),'')<>''
-            ))
-          )
-        GROUP BY r.idzlzk
-      ),
-      alloc AS (
-        SELECT a.id_zlzk,
-               SUM(CASE WHEN p.is_paid='Да' THEN a.qty ELSE 0 END)::numeric AS paid_qty,
-               SUM(CASE WHEN p.is_paid='Да' THEN a.amount ELSE 0 END)::numeric AS paid_amount,
-               SUM(CASE WHEN COALESCE(p.is_paid,'')<>'Да' AND COALESCE(z.request_flag,'')='Да' THEN a.qty ELSE 0 END)::numeric AS pending_qty,
-               SUM(CASE WHEN COALESCE(p.is_paid,'')<>'Да' AND COALESCE(z.request_flag,'')='Да' THEN a.amount ELSE 0 END)::numeric AS pending_amount
-        FROM public.zft_zlzk_allocation a
-        JOIN public.zvk z ON z.id=a.zvk_row_id
-        LEFT JOIN public.zvk_pay p ON p.zvk_row_id=z.id
-        WHERE a.zvk_row_id<>$1
-          AND COALESCE(z.request_flag,'')<>'Обнуление'
-          AND COALESCE(p.registry_flag,'')<>'Обнуление'
-        GROUP BY a.id_zlzk
-      )
-      SELECT ap.*,
-             COALESCE(al.paid_qty,0)::numeric AS paid_qty,
-             COALESCE(al.paid_amount,0)::numeric AS paid_amount,
-             COALESCE(al.pending_qty,0)::numeric AS pending_qty,
-             COALESCE(al.pending_amount,0)::numeric AS pending_amount,
-             GREATEST(ap.approved_qty-COALESCE(al.paid_qty,0)-COALESCE(al.pending_qty,0),0)::numeric AS remaining_qty,
-             GREATEST(COALESCE(ap.purchase_total,0)-COALESCE(pp.amount,0)-COALESCE(al.paid_amount,0)-COALESCE(al.pending_amount,0),0)::numeric AS remaining_amount
-      FROM approved ap
-      LEFT JOIN alloc al ON al.id_zlzk=ap.id_zlzk
-      LEFT JOIN lzk.previous_payments pp ON pp.idzlzk=ap.id_zlzk
-      ORDER BY ap.id_zlzk`, [currentRowId]);
-    return res.json({success:true,rows:q.rows});
-  } catch(e) {
-    console.error('zft-zlzk-options error',e);
-    return res.status(500).json({success:false,error:e.message});
-  }
+    const actor=await getAuthenticatedFtUser(req);
+    if(!actor)return res.status(401).json({success:false,error:'AUTH_REQUIRED'});
+    const rid=Number(req.query.zvk_row_id);
+    if(!Number.isSafeInteger(rid)||rid<=0)return res.status(400).json({success:false,error:'INVALID_ZVK_ROW_ID'});
+    const z=(await pool.query(`SELECT z.id_ft,f.input_name,f.object,f.source_type FROM public.zvk z JOIN public.ft f ON f.id_ft=z.id_ft WHERE z.id=$1`,[rid])).rows[0];
+    if(!z)return res.status(404).json({success:false,error:'ZFT_ROW_NOT_FOUND'});
+    const login=String(actor.login).trim().toLowerCase();
+    const canChange=login===String(z.input_name||'').trim().toLowerCase()||['s_zhasulan','k_ermek','a_zaitova'].includes(login);
+    if(!canChange)return res.status(403).json({success:false,error:'ZLZK_ONLY_FT_AUTHOR'});
+    const basis=(await pool.query(`SELECT id_zlzk,qty,amount FROM public.ft_lzk_basis WHERE id_ft=$1 ORDER BY id`,[z.id_ft])).rows;
+    const allocations=(await pool.query(`SELECT id_zlzk,qty,amount FROM public.zft_zlzk_allocation WHERE zvk_row_id=$1 ORDER BY id`,[rid])).rows;
+    const rows=(await pool.query(`SELECT idzlzk AS id_zlzk,object_name,material_name,unit,fact_qty AS approved_qty FROM lzk.requests WHERE (lower(trim(COALESCE(pto_status,''))) IN ('согласован','согласовано') AND trim(object_name)=trim($1)) OR idzlzk=ANY($2::text[]) ORDER BY idzlzk`,[z.object,[...new Set([...basis,...allocations].map(x=>x.id_zlzk))]])).rows;
+    const quantities=(await getSupplierPaymentQuantities_(pool,rows.map(x=>x.id_zlzk),rid)).rows;
+    const byId=new Map(quantities.map(x=>[x.id_zlzk,x]));
+    res.json({success:true,basis,allocations,rows:rows.map(x=>({...x,remaining_qty:byId.get(x.id_zlzk)?.supplier_remaining_qty??null}))});
+  }catch(e){res.status(500).json({success:false,error:e.message});}
 });
 
 app.get('/zft-zlzk-allocation', async (req,res) => {
@@ -6433,80 +6368,38 @@ app.get('/zft-zlzk-allocation', async (req,res) => {
   }catch(e){return res.status(500).json({success:false,error:e.message});}
 });
 
-app.post('/zft-zlzk-allocation/save', async (req,res) => {
-  const client=await pool.connect();
-  try {
-    const actor=await getAuthenticatedFtUserOrLogin(req, req.body?.login);
-    if(!actor)return res.status(401).json({success:false,error:'AUTH_REQUIRED'});
-    const rowId=Number(req.body?.zvk_row_id||0);
-    const allocations=Array.isArray(req.body?.allocations)?req.body.allocations:[];
-    const login=String(req.body?.login||actor.login||'').trim();
-    if(!rowId)return res.status(400).json({success:false,error:'INVALID_ZVK_ROW_ID'});
-    if(allocations.length>200)return res.status(400).json({success:false,error:'TOO_MANY_ALLOCATIONS'});
+app.post('/zft-zlzk-allocation/save', (req,res) => res.status(409).json({success:false,error:'Распределение сохраняется вместе с заявкой через /zvk-save'}));
 
-    const normalized=allocations.map(x=>({
-      id_zlzk:String(x?.id_zlzk||'').trim().toUpperCase(),
-      qty:0,
-      amount:Number(String(x?.amount??'').replace(',','.'))
-    }));
-    if(normalized.some(x=>
-      !/^ZLZK\d+$/i.test(x.id_zlzk) ||
-      !Number.isFinite(x.amount) || x.amount<=0
-    ))
-      return res.status(400).json({success:false,error:'INVALID_ZLZK_ALLOCATION'});
-    if(new Set(normalized.map(x=>x.id_zlzk)).size!==normalized.length)
-      return res.status(400).json({success:false,error:'DUPLICATE_ZLZK'});
-
-    await client.query('BEGIN');
-    const zq=await client.query(`
-      SELECT z.id,z.id_ft,z.to_pay,z.request_flag,f.input_name
-      FROM public.zvk z
-      JOIN public.ft f ON f.id_ft=z.id_ft
-      WHERE z.id=$1
-      FOR UPDATE OF z
-    `,[rowId]);
-    if(!zq.rowCount){await client.query('ROLLBACK');return res.status(404).json({success:false,error:'ZFT_ROW_NOT_FOUND'});}
-    const z=zq.rows[0];
-
-    // Выбирать/менять ZLZK может только автор строки FT — тот, кто указан в «ВводИмя».
-    const ownerLogin=String(z.input_name||'').trim().toLowerCase();
-    const actorLogin=String(actor.login||'').trim().toLowerCase();
-    const isFullZlzkEditor = actorLogin === 's_zhasulan' || actorLogin === 'k_ermek';
-    if(!isFullZlzkEditor && (!ownerLogin || ownerLogin!==actorLogin)){
-      await client.query('ROLLBACK');
-      return res.status(403).json({success:false,error:'ZLZK_ONLY_FT_AUTHOR'});
-    }
-
-    // ZLZK для ZFT необязательны. По каждой выбранной ZLZK хранится только сумма.
-    // qty сохраняется как 0 только для совместимости со старой структурой таблицы.
-    // Денежного лимита по конкретной ZLZK нет; общий предел контролируется суммой FT на фронте.
-
-    if (!normalized.length && z.request_flag === 'Да') await checkFtZlzkRows(client,[rowId],{clearing:true});
-
-    for(const x of normalized.sort((a,b)=>a.id_zlzk.localeCompare(b.id_zlzk))){
-      const rq=await client.query(`SELECT idzlzk FROM lzk.requests WHERE idzlzk=$1 AND lower(trim(COALESCE(pto_status,''))) IN ('согласован','согласовано') LIMIT 1`,[x.id_zlzk]);
-      if(!rq.rowCount){
-        await client.query('ROLLBACK');
-        return res.status(400).json({success:false,error:'ZLZK_NOT_APPROVED',id_zlzk:x.id_zlzk});
-      }
-    }
-
-    await client.query(`DELETE FROM public.zft_zlzk_allocation WHERE zvk_row_id=$1`,[rowId]);
-    for(const x of normalized){
-      await client.query(`
-        INSERT INTO public.zft_zlzk_allocation
-          (zvk_row_id,id_zlzk,qty,amount,created_by,updated_at)
-        VALUES($1,$2,$3,$4,$5,now())
-      `,[rowId,x.id_zlzk,x.qty,x.amount,login]);
-    }
-    await client.query('COMMIT');
-    return res.json({success:true,zvk_row_id:rowId,count:normalized.length});
-  }catch(e){
-    try{await client.query('ROLLBACK');}catch(_){}
-    console.error('zft-zlzk-allocation/save error',e);
-    return res.status(e.status || 500).json({success:false,error:e.message});
-  }finally{client.release();}
-});
+async function saveZftAllocationAtomic(db,req,ft,rid,flag,toPay){
+  const z=(await db.query(`SELECT z.id_ft,z.to_pay,z.request_flag,f.input_name,f.object,f.source_type,COALESCE(p.is_paid,'') AS is_paid,COALESCE(p.registry_flag,'') AS registry_flag,COALESCE(st.chief_approved,'') AS chief_approved,EXISTS(SELECT 1 FROM public.ft_lzk_basis b WHERE b.id_ft=f.id_ft) AS has_basis FROM public.zvk z JOIN public.ft f ON f.id_ft=z.id_ft LEFT JOIN public.zvk_pay p ON p.zvk_row_id=z.id LEFT JOIN public.zvk_status st ON st.zvk_row_id=z.id WHERE z.id=$1 FOR UPDATE OF z,f`,[rid])).rows[0];
+  const fail=msg=>{throw Object.assign(new Error(msg),{status:400});};
+  if(!z||z.id_ft!==ft)fail('Строка ЗФТ не относится к выбранному ФТ');
+  const old=(await db.query(`SELECT id_zlzk,qty,amount FROM public.zft_zlzk_allocation WHERE zvk_row_id=$1`,[rid])).rows;
+  const linked=z.source_type==='LZK'||z.has_basis||old.length>0;
+  if(!linked)return;
+  const supplied=req.body.zlzk_allocations;
+  if(z.is_paid==='Да'||z.registry_flag==='Да'||z.chief_approved==='Да'){
+    if(supplied!==undefined||Number(z.to_pay)!==toPay||z.request_flag!==flag)fail('Платёж уже в реестре или оплачен. Распределение закрыто для изменения.');
+    return;
+  }
+  if(flag!=='Да')return; // сохраняем исторические связи, не считаем их активными
+  const auth=await getAuthenticatedFtUserOrLogin(req,req.body.login,db);
+  if(!auth)fail('Требуется повторный вход');
+  const login=String(auth.login).trim().toLowerCase();
+  if(login!==String(z.input_name||'').trim().toLowerCase()&&!['s_zhasulan','k_ermek','a_zaitova'].includes(login))fail('Нет права распределять этот платёж');
+  if(!Array.isArray(supplied)||!supplied.length||supplied.length>200)fail('Заполните распределение ЗФТ по ЗЛЗК');
+  const rows=supplied.map(x=>({id_zlzk:String(x.id_zlzk||'').trim().toUpperCase(),qty:Number(x.qty),amount:Number(x.amount)}));
+  if(rows.some(x=>!/^ZLZK\d+$/.test(x.id_zlzk)||!Number.isFinite(x.qty)||x.qty<=0||Math.abs(x.qty*1e6-Math.round(x.qty*1e6))>0.0001||!Number.isFinite(x.amount)||x.amount<=0||Math.abs(x.amount*100-Math.round(x.amount*100))>0.0001)||new Set(rows.map(x=>x.id_zlzk)).size!==rows.length)fail('Некорректное количество, сумма или повтор ЗЛЗК');
+  if(rows.reduce((a,x)=>a+Math.round(x.amount*100),0)!==Math.round(toPay*100)||toPay<=0)fail('Распределение не равно сумме К оплате');
+  const ids=rows.map(x=>x.id_zlzk).sort();
+  const locked=(await db.query(`SELECT idzlzk,object_name,pto_status FROM lzk.requests WHERE idzlzk=ANY($1::text[]) ORDER BY idzlzk FOR UPDATE`,[ids])).rows;
+  if(locked.length!==ids.length||locked.some(x=>String(x.object_name||'').trim()!==String(z.object||'').trim()||!['согласован','согласовано'].includes(String(x.pto_status||'').trim().toLowerCase())))fail('Выберите согласованные ЗЛЗК того же объекта');
+  const balances=(await getSupplierPaymentQuantities_(db,ids,rid)).rows;
+  const byId=new Map(balances.map(x=>[x.id_zlzk,x.supplier_remaining_qty]));
+  for(const x of rows){const left=byId.get(x.id_zlzk);if(left==null||x.qty>Number(left)+0.0000001)fail(x.id_zlzk+': количество превышает остаток или остаток неизвестен');}
+  await db.query(`DELETE FROM public.zft_zlzk_allocation WHERE zvk_row_id=$1`,[rid]);
+  for(const x of rows)await db.query(`INSERT INTO public.zft_zlzk_allocation(zvk_row_id,id_zlzk,qty,amount,created_by,updated_at) VALUES($1,$2,$3,$4,$5,now())`,[rid,x.id_zlzk,x.qty,x.amount,login]);
+}
 
 // =====================================================
 // ЛЗК: сумма закупки, оплачено по FT/ZFT, выставленные счета, остаток.
@@ -6620,7 +6513,7 @@ app.post('/lzk/previous-payment', async (req,res) => {
 // Quantities for supplier panel: explicit ZFT allocations take precedence per ZFT.
 // A historical zero qty with a positive amount means quantity was not recorded.
 // FT basis without explicit allocation: proportion of invoice quantity, not physical receipt.
-async function getSupplierPaymentQuantities_(db, ids) {
+async function getSupplierPaymentQuantities_(db, ids, excludeRow = 0) {
   return db.query(`
     WITH requested AS (SELECT DISTINCT unnest($1::text[]) AS id_zlzk),
     current_zft AS (
@@ -6633,7 +6526,7 @@ async function getSupplierPaymentQuantities_(db, ids) {
       FROM current_zft
       WHERE COALESCE(request_flag,'')<>'Обнуление'
         AND COALESCE(registry_flag,'')<>'Обнуление'
-        AND COALESCE(to_pay,0)>0
+        AND id<>$2 AND COALESCE(to_pay,0)>0
         AND (is_paid='Да' OR request_flag='Да')
     ), pieces AS (
       SELECT a.id_zlzk,z.state,
@@ -6660,13 +6553,13 @@ async function getSupplierPaymentQuantities_(db, ids) {
       CASE WHEN a.id_zlzk IS NULL THEN 0 ELSE ROUND(a.paid_qty,6) END AS supplier_paid_qty,
       CASE WHEN a.id_zlzk IS NULL THEN 0 ELSE ROUND(a.pending_qty,6) END AS supplier_pending_qty,
       CASE WHEN pp.qty IS NOT NULL THEN pp.qty WHEN COALESCE(pp.amount,0)=0 THEN 0 ELSE NULL END AS supplier_previous_qty,
-      CASE WHEN req.idzlzk IS NULL OR (pp.qty IS NULL AND COALESCE(pp.amount,0)>0) THEN NULL
+      CASE WHEN req.idzlzk IS NULL THEN NULL
         WHEN a.id_zlzk IS NULL THEN ROUND(req.fact_qty-COALESCE(pp.qty,0),6)
         ELSE ROUND(req.fact_qty-COALESCE(pp.qty,0)-a.paid_qty-a.pending_qty,6) END AS supplier_remaining_qty
     FROM requested r LEFT JOIN lzk.requests req ON req.idzlzk=r.id_zlzk
     LEFT JOIN agg a ON a.id_zlzk=r.id_zlzk
     LEFT JOIN lzk.previous_payments pp ON pp.idzlzk=r.id_zlzk
-  `,[ids]);
+  `,[ids,excludeRow]);
 }
 
 app.get('/ft-lzk-balances', async (req,res) => {
