@@ -155,6 +155,7 @@ mechanization text,
   // Existing databases may have amount NOT NULL from an older schema.
   // DROP NOT NULL is idempotent and preserves all rows/amounts.
   await pool.query(`ALTER TABLE public.ft_lzk_basis ALTER COLUMN amount DROP NOT NULL;`);
+  await pool.query(`ALTER TABLE public.ft_lzk_basis ADD COLUMN IF NOT EXISTS qty numeric(20,6);`);
   await pool.query(`CREATE INDEX IF NOT EXISTS ft_lzk_basis_zlzk_idx ON public.ft_lzk_basis (id_zlzk);`);
   await pool.query(`
     CREATE TABLE IF NOT EXISTS public.ft_lzk_basis_history (
@@ -6609,6 +6610,57 @@ app.post('/lzk/previous-payment', async (req,res) => {
     res.json({success:true});
   }catch(e){console.error('previous-payment',e);res.status(500).json({success:false,error:e.message});}
 });
+// Quantities for supplier panel: explicit ZFT allocations take precedence per ZFT.
+// A historical zero qty with a positive amount means quantity was not recorded.
+// FT basis without explicit allocation: proportion of invoice quantity, not physical receipt.
+async function getSupplierPaymentQuantities_(db, ids) {
+  return db.query(`
+    WITH requested AS (SELECT DISTINCT unnest($1::text[]) AS id_zlzk),
+    current_zft AS (
+      SELECT DISTINCT ON (z.id_ft,z.id_zvk) z.id,z.id_ft,z.id_zvk,z.to_pay,z.request_flag,
+             p.is_paid,p.registry_flag
+      FROM public.zvk z LEFT JOIN public.zvk_pay p ON p.zvk_row_id=z.id
+      ORDER BY z.id_ft,z.id_zvk,z.zvk_date DESC NULLS LAST,z.id DESC
+    ), active_zft AS (
+      SELECT *, CASE WHEN is_paid='Да' THEN 'paid' ELSE 'pending' END AS state
+      FROM current_zft
+      WHERE COALESCE(request_flag,'')<>'Обнуление'
+        AND COALESCE(registry_flag,'')<>'Обнуление'
+        AND COALESCE(to_pay,0)>0
+        AND (is_paid='Да' OR request_flag='Да')
+    ), pieces AS (
+      SELECT a.id_zlzk,z.state,
+        CASE WHEN a.qty>0 THEN a.qty ELSE NULL END AS qty
+      FROM active_zft z JOIN public.zft_zlzk_allocation a ON a.zvk_row_id=z.id
+      WHERE a.id_zlzk=ANY($1::text[]) AND a.amount>0
+      UNION ALL
+      SELECT b.id_zlzk,z.state,
+        CASE WHEN b.qty>0 AND f.sum_ft>0
+          THEN b.qty*z.to_pay/f.sum_ft ELSE NULL END AS qty
+      FROM active_zft z JOIN public.ft f ON f.id_ft=z.id_ft
+      JOIN public.ft_lzk_basis b ON b.id_ft=z.id_ft
+      WHERE b.id_zlzk=ANY($1::text[])
+        AND NOT EXISTS (SELECT 1 FROM public.zft_zlzk_allocation a WHERE a.zvk_row_id=z.id)
+    ), agg AS (
+      SELECT id_zlzk,
+        CASE WHEN COUNT(*) FILTER (WHERE state='paid' AND qty IS NULL)>0 THEN NULL
+          ELSE COALESCE(SUM(qty) FILTER (WHERE state='paid'),0) END AS paid_qty,
+        CASE WHEN COUNT(*) FILTER (WHERE state='pending' AND qty IS NULL)>0 THEN NULL
+          ELSE COALESCE(SUM(qty) FILTER (WHERE state='pending'),0) END AS pending_qty
+      FROM pieces GROUP BY id_zlzk
+    )
+    SELECT r.id_zlzk,
+      CASE WHEN a.id_zlzk IS NULL THEN 0 ELSE ROUND(a.paid_qty,6) END AS supplier_paid_qty,
+      CASE WHEN a.id_zlzk IS NULL THEN 0 ELSE ROUND(a.pending_qty,6) END AS supplier_pending_qty,
+      CASE WHEN req.idzlzk IS NULL OR COALESCE(pp.amount,0)>0 THEN NULL
+        WHEN a.id_zlzk IS NULL THEN req.fact_qty
+        ELSE ROUND(req.fact_qty-a.paid_qty-a.pending_qty,6) END AS supplier_remaining_qty
+    FROM requested r LEFT JOIN lzk.requests req ON req.idzlzk=r.id_zlzk
+    LEFT JOIN agg a ON a.id_zlzk=r.id_zlzk
+    LEFT JOIN lzk.previous_payments pp ON pp.idzlzk=r.id_zlzk
+  `,[ids]);
+}
+
 app.get('/ft-lzk-balances', async (req,res) => {
   try {
     const actor = await getAuthenticatedFtUser(req);
@@ -6618,7 +6670,9 @@ app.get('/ft-lzk-balances', async (req,res) => {
       return res.status(400).json({success:false,error:'INVALID_ZLZK_IDS'});
     }
     const q = await getLzkBalancesWithPrevious_(pool, ids);
-    res.json({success:true,rows:q.rows,allocation_mode:'zft_zlzk_with_legacy_ft_basis_fallback'});
+    const quantities=await getSupplierPaymentQuantities_(pool,ids);
+    const qtyById=new Map(quantities.rows.map(r=>[r.id_zlzk,r]));
+    res.json({success:true,rows:q.rows.map(r=>({...r,...qtyById.get(r.id_zlzk)})),allocation_mode:'zft_zlzk_with_legacy_ft_basis_fallback'});
   } catch(e) {
     console.error('ft-lzk-balances error',e);
     res.status(500).json({success:false,error:e.message});
