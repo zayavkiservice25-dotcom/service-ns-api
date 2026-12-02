@@ -128,6 +128,18 @@ mechanization text,
   await pool.query(`ALTER TABLE public.ft ADD COLUMN IF NOT EXISTS contract_no text;`);
   await pool.query(`ALTER TABLE public.ft ADD COLUMN IF NOT EXISTS contract_date date;`);
 
+  // История примечаний заявки — новые сообщения добавляются, прежние не изменяются.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS lzk.request_note_history (
+      id bigserial PRIMARY KEY,
+      idzlzk text NOT NULL,
+      author_login text NOT NULL,
+      note text NOT NULL CHECK (char_length(btrim(note)) BETWEEN 1 AND 4000),
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+  `);
+  await pool.query(`CREATE INDEX IF NOT EXISTS lzk_request_note_history_lookup_idx ON lzk.request_note_history (idzlzk, id);`);
+
   // Серверные сессии: токен выдаётся один раз после входа.
   await pool.query(`
     CREATE TABLE IF NOT EXISTS public.app_sessions (
@@ -2296,6 +2308,47 @@ async function getAuthenticatedFtUserOrLogin(req, loginValue, db = pool) {
   return byToken;
 }
 
+
+// История примечаний только для Панели снабженца.
+// Существующее r.note сохраняется как legacy и не редактируется этим API.
+app.get('/lzk/request-notes', async (req, res) => {
+  try {
+    const user = await getAuthenticatedFtUser(req);
+    if (!user) return res.status(401).json({success:false,error:'AUTH_REQUIRED'});
+    const id = String(req.query.idzlzk || '').trim().toUpperCase();
+    if (!/^ZLZK\d+$/.test(id)) return res.status(400).json({success:false,error:'INVALID_ZLZK'});
+    const found = await pool.query('SELECT idzlzk,initiator,note FROM lzk.requests WHERE idzlzk=$1 LIMIT 1',[id]);
+    if (!found.rowCount) return res.status(404).json({success:false,error:'ZLZK_NOT_FOUND'});
+    const access = await pool.query('SELECT role_lzk FROM public.users WHERE lower(trim(login))=lower($1) LIMIT 1',[user.login]);
+    const role = String(access.rows[0]?.role_lzk || '').trim().toLowerCase();
+    if (String(found.rows[0].initiator || '').trim().toLowerCase() !== String(user.login).toLowerCase() && !['admin','editor','supervisor','supplier','operator','pto'].includes(role) && String(user.login).toLowerCase() !== 'z_karlygash')
+      return res.status(403).json({success:false,error:'NO_RIGHTS'});
+    const notes = await pool.query('SELECT id,author_login,note,created_at FROM lzk.request_note_history WHERE idzlzk=$1 ORDER BY id ASC',[id]);
+    return res.json({success:true,idzlzk:id,legacy_note:found.rows[0].note || '',rows:notes.rows});
+  } catch (e) { console.error('LZK NOTE LIST:',e); return res.status(500).json({success:false,error:e.message}); }
+});
+app.post('/lzk/request-notes', async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const user = await getAuthenticatedFtUser(req,client);
+    if (!user) return res.status(401).json({success:false,error:'AUTH_REQUIRED'});
+    const id = String(req.body?.idzlzk || '').trim().toUpperCase();
+    const note = String(req.body?.note || '').trim();
+    if (!/^ZLZK\d+$/.test(id) || !note || note.length > 4000) return res.status(400).json({success:false,error:'INVALID_NOTE'});
+    await client.query('BEGIN');
+    const found = await client.query('SELECT initiator FROM lzk.requests WHERE idzlzk=$1 FOR UPDATE',[id]);
+    if (!found.rowCount) {await client.query('ROLLBACK');return res.status(404).json({success:false,error:'ZLZK_NOT_FOUND'});}
+    const access = await client.query('SELECT role_lzk FROM public.users WHERE lower(trim(login))=lower($1) LIMIT 1',[user.login]);
+    const role = String(access.rows[0]?.role_lzk || '').trim().toLowerCase();
+    if (String(found.rows[0].initiator || '').trim().toLowerCase() !== String(user.login).toLowerCase() && !['admin','editor','supervisor','supplier','operator','pto'].includes(role) && String(user.login).toLowerCase() !== 'z_karlygash') {
+      await client.query('ROLLBACK');return res.status(403).json({success:false,error:'NO_RIGHTS'});
+    }
+    const saved = await client.query('INSERT INTO lzk.request_note_history (idzlzk,author_login,note) VALUES ($1,$2,$3) RETURNING id,author_login,note,created_at',[id,user.login,note]);
+    await client.query('COMMIT');
+    return res.json({success:true,row:saved.rows[0]});
+  } catch (e) {try {await client.query('ROLLBACK');}catch(_){} console.error('LZK NOTE ADD:',e);return res.status(500).json({success:false,error:e.message});}
+  finally {client.release();}
+});
 
 app.post("/login", async (req, res) => {
   try {
@@ -6021,17 +6074,40 @@ const query = `
 
 
 // Проверка остатка на сервере обязательна даже при обходе интерфейса.
+async function getLzkInvoiceQtyRemaining_(db,ids){
+  return db.query(`
+    WITH used AS (
+      SELECT b.id_zlzk, COALESCE(SUM(b.qty),0)::numeric AS invoiced_qty,
+             COUNT(*) FILTER(WHERE b.qty IS NULL OR b.qty<=0)::int AS unknown_invoices
+      FROM public.ft_lzk_basis b
+      WHERE b.id_zlzk=ANY($1::text[])
+      GROUP BY b.id_zlzk
+    )
+    SELECT r.idzlzk AS id_zlzk,r.fact_qty AS approved_qty,
+           COALESCE(u.invoiced_qty,0)::numeric AS invoiced_qty,
+           COALESCE(u.unknown_invoices,0)::int AS unknown_invoices,
+           pp.qty AS previous_qty, COALESCE(pp.amount,0)::numeric AS previous_amount,
+           CASE WHEN COALESCE(u.unknown_invoices,0)>0 OR (pp.qty IS NULL AND COALESCE(pp.amount,0)>0)
+                THEN NULL
+                ELSE ROUND(r.fact_qty-COALESCE(u.invoiced_qty,0)-COALESCE(pp.qty,0),6)
+           END AS invoice_remaining_qty
+    FROM lzk.requests r
+    LEFT JOIN used u ON u.id_zlzk=r.idzlzk
+    LEFT JOIN lzk.previous_payments pp ON pp.idzlzk=r.idzlzk
+    WHERE r.idzlzk=ANY($1::text[])
+  `,[ids]);
+}
+// Счета резервируют количество сразу при создании, даже до оплаты.
+// Проверка выполняется в той же транзакции, что INSERT ft_lzk_basis.
 async function validateLzkInvoiceBalances_(db, ids, quantities) {
-  const q=await getSupplierPaymentQuantities_(db,ids);
-  const approved=await db.query('SELECT idzlzk,fact_qty FROM lzk.requests WHERE idzlzk=ANY($1::text[])',[ids]);
-  const plan=new Map(approved.rows.map(r=>[r.idzlzk,r.fact_qty]));
+  const q=await getLzkInvoiceQtyRemaining_(db,ids);
   const byId=new Map(q.rows.map(r=>[r.id_zlzk,r]));
   for(const id of ids){
-    const r=byId.get(id);
-    const v=r?[plan.get(id),r.supplier_previous_qty??0,r.supplier_paid_qty,r.supplier_pending_qty]:[];
-    const remaining=v.length===4&&v.every(x=>x!=null&&String(x).trim()!==''&&Number.isFinite(Number(x)))?Number((Number(v[0])-Number(v[1])-Number(v[2])-Number(v[3])).toFixed(6)):null;
-    if(remaining===null||remaining<=0||Number(quantities.get(id))>remaining){
-      const e=new Error(id+': количество превышает доступный остаток ('+(remaining??'неизвестен')+')');e.httpStatus=409;throw e;
+    const r=byId.get(id), remaining=r?.invoice_remaining_qty;
+    if(remaining===null||remaining===undefined||Number(quantities.get(id))>Number(remaining)+1e-7){
+      const reason=Number(r?.unknown_invoices)>0?'у ранее созданного счёта отсутствует количество':
+        (r?.previous_qty==null&&Number(r?.previous_amount)>0?'неизвестно количество старой оплаты':'доступно '+(remaining??'неизвестно'));
+      const e=new Error(id+': превышение остатка для нового счёта ('+reason+')');e.httpStatus=409;throw e;
     }
   }
 }
@@ -6125,6 +6201,10 @@ app.post("/save-ft", async (req, res) => {
         }
         if(!lzkIds.includes(id)||lzkPriceById.has(id)||!/^\d{1,14}(?:\.\d{1,5})?$/.test(price)||Number(price)<=0)
           return res.status(400).json({success:false,error:'INVALID_ZLZK_UNIT_PRICE: '+id});
+        const qtyText=String(x?.qty??'').trim().replace(',','.');
+        if(!/^\d{1,14}(?:\.\d{1,6})?$/.test(qtyText)||Number(qtyText)<=0)
+          return res.status(400).json({success:false,error:'INVALID_INVOICE_QTY: '+id});
+        lzkQtyById.set(id,qtyText);
         lzkPriceById.set(id,price);
       }
     }
@@ -6167,10 +6247,8 @@ app.post("/save-ft", async (req, res) => {
       return res.status(400).json({ success:false, error:"sum_ft must be number" });
     }
 
-    if(origin==='LZK'){
-      const cents=lzkIds.reduce((sum,id)=>sum+Math.round(Number(lzkAmountById.get(id))*100),0);
-      if(cents!==Math.round(sumNum*100))return res.status(400).json({success:false,error:'FT_SUM_MISMATCH'});
-    }
+    // Сумма проверяется ниже, после загрузки СОГЛАСОВАННОГО количества
+    // и расчёта amount = fact_qty × unit_price внутри транзакции.
     await client.query("BEGIN");
 
     // Все выбранные ZLZK должны существовать; проверка внутри одной транзакции.
@@ -6199,8 +6277,9 @@ app.post("/save-ft", async (req, res) => {
         !['согласован','согласовано'].includes(String(x.pto_status||'').trim().toLowerCase())||Number(x.fact_qty)<=0))
         throw new Error('Не все ЗЛЗК согласованы или количество не положительное');
       for(const x of approved.rows){
-        const qty=Number(x.fact_qty);
-        lzkQtyById.set(x.idzlzk,String(x.fact_qty));
+        const qty=Number(lzkQtyById.get(x.idzlzk));
+        if(!Number.isFinite(qty)||qty<=0||qty>Number(x.fact_qty)+1e-7)
+          throw new Error('Количество счёта должно быть больше нуля и не превышать согласованное по '+x.idzlzk);
         const price=Number(lzkPriceById.get(x.idzlzk));
         // Сервер, а не браузер, вычисляет сумму.
         lzkAmountById.set(x.idzlzk,(Math.round(qty*price*100)/100).toFixed(2));
@@ -6335,6 +6414,10 @@ app.post("/save-ft", async (req, res) => {
       `,
       [newZvk.rows[0].id, String(legal_entity).trim()]
     );
+
+    // Реквизиты каждого счёта остаются в public.ft, количество/цена/сумма — в
+    // public.ft_lzk_basis. НЕ перезаписываем lzk.supply: у одной ЗЛЗК могут быть
+    // разные поставщики и договоры. Панель читает счета через /lzk/ft-invoices.
 
     await client.query("COMMIT");
 
@@ -6622,6 +6705,28 @@ async function getSupplierPaymentQuantities_(db, ids, excludeRow = 0) {
   `,[ids,excludeRow]);
 }
 
+// Все счета ФТ по одной ЗЛЗК — не перезаписываем поставщика вторым счётом.
+app.get('/lzk/ft-invoices',async(req,res)=>{
+ try{
+  const actor=await getAuthenticatedFtUser(req);
+  if(!actor)return res.status(401).json({success:false,error:'AUTH_REQUIRED'});
+  const ids=String(req.query.ids||'').split(',').map(x=>x.trim().toUpperCase()).filter(Boolean);
+  if(!ids.length||ids.length>100||ids.some(x=>!/^ZLZK\d+$/.test(x)))
+    return res.status(400).json({success:false,error:'INVALID_ZLZK_IDS'});
+  const q=await pool.query(`
+    SELECT b.id_zlzk,b.id_ft,b.qty,b.unit_price,b.amount,
+           f.contractor AS supplier_name,f.contract_no AS contract_details,
+           f.invoice_no,f.invoice_date,f.invoice_pdf,f.input_date
+    FROM public.ft_lzk_basis b JOIN public.ft f ON f.id_ft=b.id_ft
+    WHERE b.id_zlzk=ANY($1::text[])
+    ORDER BY f.input_date DESC NULLS LAST,b.id DESC
+  `,[ids]);
+  // Денежные поля Панели снабженца доступны только Карлыгаш.
+  const canSeeMoney=String(actor.login||'').trim().toLowerCase()==='z_karlygash';
+  res.json({success:true,rows:q.rows.map(x=>canSeeMoney?x:{...x,unit_price:null,amount:null})});
+ }catch(e){console.error('lzk/ft-invoices',e);res.status(500).json({success:false,error:e.message});}
+});
+
 app.get('/ft-lzk-balances', async (req,res) => {
   try {
     const actor = await getAuthenticatedFtUser(req);
@@ -6632,8 +6737,10 @@ app.get('/ft-lzk-balances', async (req,res) => {
     }
     const q = await getLzkBalancesWithPrevious_(pool, ids);
     const quantities=await getSupplierPaymentQuantities_(pool,ids);
+    const invoiceRemaining=await getLzkInvoiceQtyRemaining_(pool,ids);
+    const invoicesById=new Map(invoiceRemaining.rows.map(r=>[r.id_zlzk,r]));
     const qtyById=new Map(quantities.rows.map(r=>[r.id_zlzk,r]));
-    res.json({success:true,rows:q.rows.map(r=>({...r,...qtyById.get(r.id_zlzk)})),allocation_mode:'zft_zlzk_with_legacy_ft_basis_fallback'});
+    res.json({success:true,rows:q.rows.map(r=>({...r,...qtyById.get(r.id_zlzk),...invoicesById.get(r.id_zlzk)})),allocation_mode:'zft_zlzk_with_legacy_ft_basis_fallback'});
   } catch(e) {
     console.error('ft-lzk-balances error',e);
     res.status(500).json({success:false,error:e.message});
@@ -12480,7 +12587,9 @@ app.get("/lzk/supply", async (req, res) => {
           a.material_name AS tmc_name,
           a.unit,
           COALESCE(a.fact_qty, 0) AS qty,
-          a.note,
+          concat_ws(E'\n', NULLIF(a.note,''),
+            (SELECT string_agg(to_char(h.created_at AT TIME ZONE 'Asia/Almaty','DD.MM.YYYY, HH24:MI:SS') || ' · ' || h.author_login || ' · ' || h.note, E'\n' ORDER BY h.id)
+             FROM lzk.request_note_history h WHERE h.idzlzk=a.idzlzk)) AS note,
           to_char(a.deadline, 'YYYY-MM-DD') AS deadline,
           a.documents_url AS pdf,
           a.pto_status AS pto,
@@ -12550,7 +12659,9 @@ app.get("/lzk/supply", async (req, res) => {
           s.component AS tmc_name,
           a.unit,
           COALESCE(s.ordered_qty, 0) AS qty,
-          a.note,
+          concat_ws(E'\n', NULLIF(a.note,''),
+            (SELECT string_agg(to_char(h.created_at AT TIME ZONE 'Asia/Almaty','DD.MM.YYYY, HH24:MI:SS') || ' · ' || h.author_login || ' · ' || h.note, E'\n' ORDER BY h.id)
+             FROM lzk.request_note_history h WHERE h.idzlzk=a.idzlzk)) AS note,
           to_char(a.deadline, 'YYYY-MM-DD') AS deadline,
           a.documents_url AS pdf,
           a.pto_status AS pto,
