@@ -156,6 +156,33 @@ mechanization text,
   // DROP NOT NULL is idempotent and preserves all rows/amounts.
   await pool.query(`ALTER TABLE public.ft_lzk_basis ALTER COLUMN amount DROP NOT NULL;`);
   await pool.query(`ALTER TABLE public.ft_lzk_basis ADD COLUMN IF NOT EXISTS qty numeric(20,6);`);
+  // Сумма основания рассчитывается как согласованное количество × цена.
+  await pool.query(`ALTER TABLE public.ft_lzk_basis ADD COLUMN IF NOT EXISTS unit_price numeric(18,5);`);
+  // Первая версия количества сохраняется независимо от последующих корректировок.
+  await pool.query(`ALTER TABLE lzk.requests ADD COLUMN IF NOT EXISTS initial_qty numeric(18,6);`);
+  await pool.query(`UPDATE lzk.requests SET initial_qty=fact_qty WHERE initial_qty IS NULL;`);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS lzk.request_qty_changes (
+      id bigserial PRIMARY KEY,
+      idzlzk text NOT NULL,
+      idlzk text NOT NULL,
+      original_qty numeric(18,6) NOT NULL,
+      previous_qty numeric(18,6) NOT NULL,
+      proposed_qty numeric(18,6) NOT NULL CHECK (proposed_qty >= 0),
+      status text NOT NULL CHECK (status IN ('PENDING','APPROVED','REJECTED')),
+      requested_by text NOT NULL,
+      requested_at timestamptz NOT NULL DEFAULT now(),
+      decided_by text,
+      decided_at timestamptz,
+      reason text,
+      decision_note text
+    );
+  `);
+  await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS lzk_qty_one_pending_uq
+    ON lzk.request_qty_changes (idzlzk) WHERE status='PENDING';`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS lzk_qty_history_idx
+    ON lzk.request_qty_changes (idzlzk, requested_at DESC);`);
+
   await pool.query(`CREATE INDEX IF NOT EXISTS ft_lzk_basis_zlzk_idx ON public.ft_lzk_basis (id_zlzk);`);
   await pool.query(`
     CREATE TABLE IF NOT EXISTS public.ft_lzk_basis_history (
@@ -2788,6 +2815,14 @@ app.post("/ft-update-main", async (req, res) => {
       }
     }
 
+    // Количество и итог счёта ЛЗК изменяются только через согласование ЗЛЗК
+    // и ввод цены; общий /ft-update-main не может заменить рассчитанную сумму.
+    if (sumValue !== null) {
+      const locked = await pool.query(`SELECT 1 FROM public.ft f WHERE f.id_ft=$1
+        AND (COALESCE(f.source_type,'MANUAL')='LZK'
+          OR EXISTS(SELECT 1 FROM public.ft_lzk_basis b WHERE b.id_ft=f.id_ft))`,[idFt]);
+      if (locked.rowCount) return res.status(409).json({success:false,error:'LZK_FT_AMOUNT_IS_CALCULATED_FROM_PRICE'});
+    }
     const r = await pool.query(`
       UPDATE public.ft
       SET
@@ -6073,15 +6108,24 @@ app.post("/save-ft", async (req, res) => {
     }
     let lzkAmountById=new Map();
     const lzkQtyById=new Map();
+    const lzkPriceById=new Map();
     if(origin==='LZK'){
       if(!Array.isArray(idzlzk_amounts)||idzlzk_amounts.length!==lzkIds.length)return res.status(400).json({success:false,error:'ZLZK_AMOUNTS_REQUIRED'});
       for(const x of idzlzk_amounts){
-        const id=String(x?.id_zlzk||'').trim();const value=String(x?.amount??'').trim();
-        if(!/^\d+(?:\.\d{1,2})?$/.test(value)||!lzkIds.includes(id)||lzkAmountById.has(id)||Number(value)<=0)return res.status(400).json({success:false,error:'INVALID_ZLZK_AMOUNT'});
-        const qty=String(x?.qty??'').trim().replace(',','.');
-        if(!/^\d{1,14}(?:\.\d{1,6})?$/.test(qty)||!Number.isFinite(Number(qty))||Number(qty)<=0)return res.status(400).json({success:false,error:'INVALID_ZLZK_QTY: '+id});
-        lzkQtyById.set(id,qty);
-        lzkAmountById.set(id,value);
+        const id=String(x?.id_zlzk||'').trim();
+        // Некоторые опубликованные Code.gs передают старый формат qty + amount,
+        // поэтому при отсутствии нового unit_price восстанавливаем цену из них.
+        let price=String(x?.unit_price??x?.price??'').trim().replace(',','.');
+        if(!price){
+          const oldQty=Number(String(x?.qty??'').replace(',','.'));
+          const oldAmount=Number(String(x?.amount??'').replace(',','.'));
+          if(!Number.isFinite(oldQty)||oldQty<=0||!Number.isFinite(oldAmount)||oldAmount<=0)
+            return res.status(400).json({success:false,error:'UNIT_PRICE_REQUIRED: '+id});
+          price=(oldAmount/oldQty).toFixed(5);
+        }
+        if(!lzkIds.includes(id)||lzkPriceById.has(id)||!/^\d{1,14}(?:\.\d{1,5})?$/.test(price)||Number(price)<=0)
+          return res.status(400).json({success:false,error:'INVALID_ZLZK_UNIT_PRICE: '+id});
+        lzkPriceById.set(id,price);
       }
     }
     if ((origin === "LZK" && lzkIds.length === 0) || (origin !== "LZK" && lzkIds.length > 0)) {
@@ -6148,6 +6192,22 @@ app.post("/save-ft", async (req, res) => {
       for(const id of [...lzkIds].sort()){
         await client.query('SELECT pg_advisory_xact_lock(hashtext($1))',['ft-lzk:'+id]);
       }
+      const approved=await client.query(`
+        SELECT idzlzk,fact_qty,pto_status FROM lzk.requests
+        WHERE idzlzk=ANY($1::text[]) ORDER BY idzlzk FOR UPDATE`,[lzkIds]);
+      if(approved.rows.length!==lzkIds.length||approved.rows.some(x=>
+        !['согласован','согласовано'].includes(String(x.pto_status||'').trim().toLowerCase())||Number(x.fact_qty)<=0))
+        throw new Error('Не все ЗЛЗК согласованы или количество не положительное');
+      for(const x of approved.rows){
+        const qty=Number(x.fact_qty);
+        lzkQtyById.set(x.idzlzk,String(x.fact_qty));
+        const price=Number(lzkPriceById.get(x.idzlzk));
+        // Сервер, а не браузер, вычисляет сумму.
+        lzkAmountById.set(x.idzlzk,(Math.round(qty*price*100)/100).toFixed(2));
+      }
+      const expectedCents=lzkIds.reduce((s,id)=>s+Math.round(Number(lzkAmountById.get(id))*100),0);
+      if(expectedCents!==Math.round(Number(sum_ft)*100))
+        throw new Error('FT_SUM_MISMATCH_APPROVED_QTY_X_PRICE');
       await validateLzkInvoiceBalances_(client,lzkIds,lzkQtyById);
     }
 
@@ -6234,8 +6294,8 @@ app.post("/save-ft", async (req, res) => {
     // Первоначальное основание FT (не фактическое распределение будущих ZFT).
     for (const id_zlzk of lzkIds) {
       await client.query(
-        `INSERT INTO public.ft_lzk_basis (id_ft, id_zlzk, amount, qty) VALUES ($1, $2, $3, $4)`,
-        [id_ft, id_zlzk, lzkAmountById.get(id_zlzk), lzkQtyById.get(id_zlzk)]
+        `INSERT INTO public.ft_lzk_basis (id_ft, id_zlzk, amount, qty, unit_price) VALUES ($1, $2, $3, $4, $5)`,
+        [id_ft, id_zlzk, lzkAmountById.get(id_zlzk), lzkQtyById.get(id_zlzk), lzkPriceById.get(id_zlzk)]
       );
     }
 
@@ -6587,7 +6647,7 @@ app.get('/ft-lzk-basis/candidates', async (req,res) => {
     const search = String(req.query.q || '').trim().slice(0,150);
     const pattern = '%' + search + '%';
     const data = await pool.query(`
-      SELECT r.idzlzk, r.object_name, r.material_name,
+      SELECT r.idzlzk, r.object_name, r.material_name, r.fact_qty AS approved_qty,
              COALESCE((SELECT MAX(s.supplier_name) FROM lzk.supply s WHERE s.idzlzk=r.idzlzk),'') AS supplier_name
       FROM lzk.requests r
       WHERE r.idzlzk ILIKE $1
@@ -6622,7 +6682,7 @@ app.get("/ft-lzk-basis", async (req, res) => {
     if (!privileged && actorLogin !== owner) return res.status(403).json({success:false,error:'NO_VIEW_RIGHTS'});
 
     const basis = await pool.query(
-      `SELECT id_zlzk, amount, created_at
+      `SELECT id_zlzk, qty, amount, unit_price, created_at
        FROM public.ft_lzk_basis WHERE id_ft=$1 ORDER BY id`, [idFt]
     );
     const history = await pool.query(
@@ -6641,130 +6701,58 @@ app.get("/ft-lzk-basis", async (req, res) => {
 // { id_ft:"FT50", idzlzk_ids:["ZLZK101","ZLZK102"] } + Authorization: Bearer <token>
 // Передаётся ПОЛНЫЙ итоговый список; пустой список удаляет все связи.
 app.post("/ft-lzk-basis/update", async (req, res) => {
-  const idFt = String(req.body?.id_ft || "").trim();
-  const rawIds = req.body?.idzlzk_ids;
-  if (!idFt || !Array.isArray(rawIds)) {
-    return res.status(400).json({success:false, error:"id_ft, idzlzk_ids required"});
-  }
-  if (rawIds.length > 500 || rawIds.some(v => typeof v !== "string")) {
-    return res.status(400).json({success:false, error:"INVALID_ZLZK_LIST"});
-  }
-  const ids = rawIds.map(x => x.trim());
-  if (ids.some(x => !x || x.length > 120) || new Set(ids).size !== ids.length) {
-    return res.status(400).json({success:false, error:"EMPTY_OR_DUPLICATE_ZLZK"});
-  }
-
-  const amounts=req.body?.idzlzk_amounts;
-  if(!Array.isArray(amounts)||amounts.length!==ids.length)return res.status(400).json({success:false,error:'ZLZK_AMOUNTS_REQUIRED'});
-  const amountById=new Map();
-  for(const row of amounts){
-    const id=String(row?.id_zlzk||'').trim(), amount=String(row?.amount??'').trim();
-    if(!ids.includes(id)||amountById.has(id)||!/^\d+(?:\.\d{1,2})?$/.test(amount)||Number(amount)<=0)return res.status(400).json({success:false,error:'INVALID_ZLZK_AMOUNT'});
-    amountById.set(id,amount);
-  }
-  const totalCents=ids.reduce((acc,id)=>acc+Math.round(Number(amountById.get(id))*100),0);
-  if(!Number.isSafeInteger(totalCents)||totalCents<=0)return res.status(400).json({success:false,error:'INVALID_FT_TOTAL'});
-  const client = await pool.connect();
-  try {
-    const actor = await getAuthenticatedFtUser(req, client);
-    if (!actor) return res.status(401).json({success:false, error:'AUTH_REQUIRED'});
-    const login = String(actor.login).trim().toLowerCase();
-    await client.query("BEGIN");
-    const ftResult = await client.query(
-      `SELECT id_ft, input_name, sum_ft FROM public.ft WHERE id_ft=$1 FOR UPDATE`, [idFt]
-    );
-    if (!ftResult.rowCount) {
-      await client.query("ROLLBACK");
-      return res.status(404).json({success:false, error:"FT_NOT_FOUND"});
+  const client=await pool.connect();
+  try{
+    const actor=await getAuthenticatedFtUser(req,client);
+    if(!actor)return res.status(401).json({success:false,error:'AUTH_REQUIRED'});
+    const idFt=String(req.body?.id_ft||'').trim();
+    if(!/^FT\d+$/.test(idFt))return res.status(400).json({success:false,error:'INVALID_FT'});
+    const submitted=req.body?.idzlzk_prices;
+    if(!Array.isArray(submitted)||!submitted.length||submitted.length>200)
+      return res.status(400).json({success:false,error:'UNIT_PRICES_REQUIRED'});
+    const prices=new Map();
+    for(const x of submitted){
+      const id=String(x?.id_zlzk||'').trim().toUpperCase();
+      const price=String(x?.unit_price??'').trim().replace(',','.');
+      if(!/^ZLZK\d+$/.test(id)||prices.has(id)||!/^\d{1,14}(?:\.\d{1,5})?$/.test(price)||Number(price)<=0)
+        return res.status(400).json({success:false,error:'INVALID_PRICE_OR_ID'});
+      prices.set(id,price);
     }
-
-    // Ручная сумма FT неизменна при редактировании BASIS.
-    if (Math.round(Number(ftResult.rows[0].sum_ft || 0)*100) !== totalCents) {
-      await client.query('ROLLBACK');
-      return res.status(409).json({success:false,error:'BASIS_SUM_MUST_EQUAL_MANUAL_FT_SUM'});
+    await client.query('BEGIN');
+    const ft=(await client.query('SELECT * FROM public.ft WHERE id_ft=$1 FOR UPDATE',[idFt])).rows[0];
+    if(!ft){await client.query('ROLLBACK');return res.status(404).json({success:false,error:'FT_NOT_FOUND'});}
+    const login=String(actor.login).trim().toLowerCase();
+    if(login!==String(ft.input_name||'').trim().toLowerCase()){
+      await client.query('ROLLBACK');return res.status(403).json({success:false,error:'ONLY_FT_CREATOR_CAN_EDIT_BASIS'});
     }
-
-    // Никто, включая администратора, не может менять чужой FT BASIS.
-    // Сравнение именно с создателем счета, а не с именем заявителя ZFT.
-    const owner = String(ftResult.rows[0].input_name || "").trim().toLowerCase();
-    if (owner !== login) {
-      await client.query("ROLLBACK");
-      return res.status(403).json({success:false, error:"ONLY_FT_CREATOR_CAN_EDIT_BASIS"});
+    const basis=(await client.query('SELECT * FROM public.ft_lzk_basis WHERE id_ft=$1 ORDER BY id FOR UPDATE',[idFt])).rows;
+    if(basis.length!==prices.size||basis.some(x=>!prices.has(x.id_zlzk))){
+      await client.query('ROLLBACK');return res.status(409).json({success:false,error:'BASIS_IDS_ARE_FIXED'});
     }
-
-    if (ids.length) {
-      const found = await client.query(
-        `SELECT DISTINCT idzlzk FROM lzk.requests WHERE idzlzk=ANY($1::text[])`, [ids]
-      );
-      const known = new Set(found.rows.map(r => String(r.idzlzk)));
-      const missing = ids.filter(x => !known.has(x));
-      if (missing.length) {
-        await client.query("ROLLBACK");
-        return res.status(400).json({success:false, error:"UNKNOWN_ZLZK", missing});
-      }
+    let totalCents=0;
+    for(const x of basis){
+      // Историческое количество, зафиксированное при выставлении счёта,
+      // никогда не заменяем актуальным количеством заявки автоматически.
+      if(x.qty==null||Number(x.qty)<=0)throw new Error('У старого основания '+x.id_zlzk+' нет сохранённого количества');
+      const newAmount=Math.round(Number(x.qty)*Number(prices.get(x.id_zlzk))*100)/100;
+      if(!Number.isSafeInteger(Math.round(newAmount*100))||newAmount<=0)throw new Error('INVALID_AMOUNT');
+      totalCents+=Math.round(newAmount*100);
+      if(Math.round(Number(x.amount||0)*100)!==Math.round(newAmount*100))
+        await client.query(`INSERT INTO public.ft_lzk_basis_history (id_ft,id_zlzk,action,changed_by,old_amount,new_amount)
+          VALUES($1,$2,'AMOUNT_CHANGE',$3,$4,$5)`,[idFt,x.id_zlzk,login,x.amount,newAmount]);
+      await client.query(`UPDATE public.ft_lzk_basis SET unit_price=$3, amount=$4 WHERE id_ft=$1 AND id_zlzk=$2`,
+        [idFt,x.id_zlzk,prices.get(x.id_zlzk),newAmount]);
     }
-
-    const current = await client.query(
-      `SELECT id_zlzk, amount FROM public.ft_lzk_basis WHERE id_ft=$1 FOR UPDATE`, [idFt]
-    );
-    const old = new Set(current.rows.map(r => String(r.id_zlzk)));
-    const oldAmounts=new Map(current.rows.map(r=>[String(r.id_zlzk),r.amount]));
-    const desired = new Set(ids);
-    const remove = [...old].filter(x => !desired.has(x));
-    const add = ids.filter(x => !old.has(x));
-    const changed = ids.filter(x=>old.has(x)&&Math.round(Number(oldAmounts.get(x))*100)!==Math.round(Number(amountById.get(x))*100));
-    // Не сокращать сумму FT ниже уже распределённой суммы по ZFT.
-    const allocated=await client.query(`
-      SELECT COALESCE(SUM(GREATEST(COALESCE(v.to_pay,0),0)),0) AS total
-      FROM (SELECT DISTINCT ON (id_zvk) id_zvk,to_pay FROM public.zvk
-            WHERE id_ft=$1 ORDER BY id_zvk,zvk_date DESC NULLS LAST,id DESC) v`,[idFt]);
-    if(Math.round(Number(allocated.rows[0].total)*100)>totalCents){
-      await client.query('ROLLBACK');
-      return res.status(409).json({success:false,error:'FT_TOTAL_BELOW_ZFT_ALLOCATIONS'});
+    const allocated=(await client.query(`SELECT COALESCE(SUM(COALESCE(z.to_pay,0)),0) AS used
+      FROM public.zvk z WHERE z.id_ft=$1 AND z.request_flag='Да'`,[idFt])).rows[0];
+    if(totalCents<Math.round(Number(allocated.used||0)*100)){
+      await client.query('ROLLBACK');return res.status(409).json({success:false,error:'FT_TOTAL_BELOW_ZFT_ALLOCATIONS'});
     }
-
-    if (remove.length) {
-      await client.query(
-        `DELETE FROM public.ft_lzk_basis WHERE id_ft=$1 AND id_zlzk=ANY($2::text[])`,
-        [idFt, remove]
-      );
-    }
-    for (const id of add) {
-      await client.query(
-        `INSERT INTO public.ft_lzk_basis (id_ft, id_zlzk, amount) VALUES ($1,$2,$3)`, [idFt, id, amountById.get(id)]
-      );
-    }
-    for(const id of changed){await client.query(`UPDATE public.ft_lzk_basis SET amount=$3 WHERE id_ft=$1 AND id_zlzk=$2`,[idFt,id,amountById.get(id)]);}
-    for (const id of remove) {
-      await client.query(
-        `INSERT INTO public.ft_lzk_basis_history (id_ft, id_zlzk, action, changed_by, old_amount)
-         VALUES ($1,$2,'REMOVE',$3,$4)`, [idFt, id, login, oldAmounts.get(id)]
-      );
-    }
-    for (const id of add) {
-      await client.query(
-        `INSERT INTO public.ft_lzk_basis_history (id_ft, id_zlzk, action, changed_by, new_amount)
-         VALUES ($1,$2,'ADD',$3,$4)`, [idFt, id, login, amountById.get(id)]
-      );
-    }
-    for(const id of changed){await client.query(`INSERT INTO public.ft_lzk_basis_history (id_ft,id_zlzk,action,changed_by,old_amount,new_amount) VALUES ($1,$2,'AMOUNT_CHANGE',$3,$4,$5)`,[idFt,id,login,oldAmounts.get(id),amountById.get(id)]);}
-    // НЕ меняем public.ft.sum_ft: это ручная сумма счета.
-    // Если к обычному FT впервые добавили основание, он становится LZK.
-    // При удалении всех связей статус LZK не сбрасываем автоматически:
-    // это сохраняет факт происхождения для аудита.
-    if (ids.length) {
-      await client.query(`UPDATE public.ft SET source_type='LZK' WHERE id_ft=$1`, [idFt]);
-    }
-
-    await client.query("COMMIT");
-    return res.json({success:true, id_ft:idFt, idzlzk_ids:ids, added:add, removed:remove, sum_ft:ftResult.rows[0].sum_ft});
-  } catch (e) {
-    try { await client.query("ROLLBACK"); } catch (_) {}
-    console.error("UPDATE FT-LZK-BASIS ERROR:", e);
-    return res.status(500).json({success:false, error:"INTERNAL_ERROR"});
-  } finally {
-    client.release();
-  }
+    await client.query('UPDATE public.ft SET sum_ft=$2 WHERE id_ft=$1',[idFt,totalCents/100]);
+    await client.query('COMMIT');
+    return res.json({success:true,id_ft:idFt,sum_ft:(totalCents/100).toFixed(2)});
+  }catch(e){try{await client.query('ROLLBACK')}catch(_){}console.error('FT BASIS PRICE UPDATE',e);return res.status(500).json({success:false,error:e.message})}
+  finally{client.release()}
 });
 
 // =====================================================
@@ -11966,6 +11954,7 @@ app.post("/lzk/requests", async (req, res) => {
         material_name,
         unit,
         fact_qty,
+        initial_qty,
         pto_status,
         note,
         deadline,
@@ -11974,7 +11963,7 @@ app.post("/lzk/requests", async (req, res) => {
         updated_at
       )
       VALUES (
-        $1,$2,$3,COALESCE($4,NOW()),$5,$6,$7,$8,$9,$10,
+        $1,$2,$3,COALESCE($4,NOW()),$5,$6,$7,$8,$9,$10,$10,
         'На рассмотрении',$11,$12,$13,NOW(),NOW()
       )
     `, [
@@ -12076,6 +12065,127 @@ app.get("/lzk/requests/pending", (req, res) => {
 
 app.get("/lzk/requests/approved", (req, res) => {
   return getLzkRequestRows(req, res, true);
+});
+
+// ============================================================================
+// LZK: изменение количества после согласования первоначальной заявки.
+// Редактор видит проект изменения, но fact_qty меняется только после решения.
+// КАРЛЫГАШ (z_karlygash) вправе менять все заявки с немедленным утверждением.
+// Не запрещаем отрицательный остаток лимита: показываем его согласующему.
+// ============================================================================
+const LZK_QTY_APPROVER = 'z_karlygash';
+const lzkQtyNum = (v) => {
+  const x=String(v??'').trim().replace(',','.');
+  return /^\d{1,14}(?:\.\d{1,6})?$/.test(x) && Number.isFinite(Number(x)) ? Number(x) : null;
+};
+const lzkQtyError = (res,status,code) => res.status(status).json({success:false,error:code});
+async function lzkQtySnapshot(db, idzlzk){
+  const row=await db.query(`
+    SELECT r.idzlzk,r.idlzk,r.initiator,r.fact_qty,r.initial_qty,r.pto_status,
+      COALESCE(l.plan_qty,0) AS limit_qty,
+      COALESCE((SELECT SUM(COALESCE(r2.fact_qty,0))
+        FROM lzk.requests r2 WHERE r2.idlzk=r.idlzk
+        AND lower(trim(COALESCE(r2.pto_status,''))) IN ('согласован','согласовано')),0) AS used_qty
+    FROM lzk.requests r
+    LEFT JOIN lzk.limits l ON l.idlzk=r.idlzk
+    WHERE r.idzlzk=$1 FOR UPDATE OF r
+  `,[idzlzk]);
+  return row.rows[0]||null;
+}
+app.post('/lzk/qty-changes/submit',async(req,res)=>{
+  const client=await pool.connect();
+  try {
+    const actor=await getAuthenticatedFtUser(req,client);
+    if(!actor)return lzkQtyError(res,401,'AUTH_REQUIRED');
+    const login=String(actor.login).trim().toLowerCase();
+    const id=String(req.body?.idzlzk||'').trim().toUpperCase();
+    const qty=lzkQtyNum(req.body?.qty);
+    const reason=String(req.body?.reason||'').trim().slice(0,1000);
+    if(!/^ZLZK\d+$/.test(id)||qty===null)return lzkQtyError(res,400,'INVALID_ID_OR_QTY');
+    await client.query('BEGIN');
+    const r=await lzkQtySnapshot(client,id);
+    if(!r){await client.query('ROLLBACK');return lzkQtyError(res,404,'ZLZK_NOT_FOUND');}
+    if(!['согласован','согласовано'].includes(String(r.pto_status||'').trim().toLowerCase())){
+      await client.query('ROLLBACK');return lzkQtyError(res,409,'ZLZK_NOT_APPROVED');
+    }
+    if(login!==LZK_QTY_APPROVER&&login!==String(r.initiator||'').trim().toLowerCase()){
+      await client.query('ROLLBACK');return lzkQtyError(res,403,'ONLY_INITIATOR_OR_KARLYGASH');
+    }
+    if(Math.abs(Number(r.fact_qty)-qty)<0.0000001){
+      await client.query('ROLLBACK');return lzkQtyError(res,409,'QTY_NOT_CHANGED');
+    }
+    const pending=await client.query(`SELECT id FROM lzk.request_qty_changes WHERE idzlzk=$1 AND status='PENDING'`,[id]);
+    if(pending.rowCount){await client.query('ROLLBACK');return lzkQtyError(res,409,'CHANGE_ALREADY_PENDING');}
+    const auto=login===LZK_QTY_APPROVER;
+    const saved=await client.query(`
+      INSERT INTO lzk.request_qty_changes
+        (idzlzk,idlzk,original_qty,previous_qty,proposed_qty,status,requested_by,
+         decided_by,decided_at,reason)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,CASE WHEN $9 THEN now() ELSE NULL END,$10)
+      RETURNING *
+    `,[id,r.idlzk,r.initial_qty??r.fact_qty,r.fact_qty,qty,auto?'APPROVED':'PENDING',
+      login,auto?login:null,auto,reason]);
+    if(auto)await client.query('UPDATE lzk.requests SET fact_qty=$2,updated_at=now() WHERE idzlzk=$1',[id,qty]);
+    await client.query('COMMIT');
+    res.json({success:true,change:saved.rows[0],
+      limit_remaining_before:Number(r.limit_qty)-Number(r.used_qty),
+      limit_remaining_after_approval:Number(r.limit_qty)-Number(r.used_qty)+Number(r.fact_qty)-qty});
+  }catch(e){try{await client.query('ROLLBACK')}catch(_){}console.error('LZK QTY SUBMIT',e);res.status(500).json({success:false,error:e.code==='23505'?'CHANGE_ALREADY_PENDING':e.message})}
+  finally{client.release()}
+});
+app.get('/lzk/qty-changes/pending',async(req,res)=>{
+  try{
+    const actor=await getAuthenticatedFtUser(req);
+    if(!actor)return lzkQtyError(res,401,'AUTH_REQUIRED');
+    if(String(actor.login).trim().toLowerCase()!==LZK_QTY_APPROVER)return lzkQtyError(res,403,'KARLYGASH_ONLY');
+    const q=await pool.query(`
+      SELECT c.*,r.object_name,r.material_name,r.unit,l.plan_qty AS limit_qty,
+       COALESCE((SELECT SUM(COALESCE(x.fact_qty,0)) FROM lzk.requests x WHERE x.idlzk=c.idlzk AND lower(trim(COALESCE(x.pto_status,''))) IN ('согласован','согласовано')),0) AS used_qty,
+       COALESCE(l.plan_qty,0)-COALESCE((SELECT SUM(COALESCE(x.fact_qty,0)) FROM lzk.requests x WHERE x.idlzk=c.idlzk AND lower(trim(COALESCE(x.pto_status,''))) IN ('согласован','согласовано')),0) AS current_remaining,
+       COALESCE(l.plan_qty,0)-COALESCE((SELECT SUM(COALESCE(x.fact_qty,0)) FROM lzk.requests x WHERE x.idlzk=c.idlzk AND lower(trim(COALESCE(x.pto_status,''))) IN ('согласован','согласовано')),0)+c.previous_qty-c.proposed_qty AS proposed_remaining
+      FROM lzk.request_qty_changes c JOIN lzk.requests r ON r.idzlzk=c.idzlzk
+      LEFT JOIN lzk.limits l ON l.idlzk=c.idlzk
+      WHERE c.status='PENDING' ORDER BY c.requested_at ASC,c.id ASC LIMIT 500
+    `);
+    res.json({success:true,rows:q.rows});
+  }catch(e){console.error('LZK QTY PENDING',e);res.status(500).json({success:false,error:e.message})}
+});
+app.get('/lzk/qty-changes/history',async(req,res)=>{
+  try{
+    const actor=await getAuthenticatedFtUser(req);
+    if(!actor)return lzkQtyError(res,401,'AUTH_REQUIRED');
+    const id=String(req.query.idzlzk||'').trim().toUpperCase();
+    if(!/^ZLZK\d+$/.test(id))return lzkQtyError(res,400,'INVALID_ID');
+    const owner=await pool.query('SELECT initiator FROM lzk.requests WHERE idzlzk=$1',[id]);
+    if(!owner.rowCount)return lzkQtyError(res,404,'ZLZK_NOT_FOUND');
+    const login=String(actor.login).trim().toLowerCase();
+    if(login!==LZK_QTY_APPROVER&&login!==String(owner.rows[0].initiator||'').trim().toLowerCase())return lzkQtyError(res,403,'NO_RIGHTS');
+    const q=await pool.query('SELECT * FROM lzk.request_qty_changes WHERE idzlzk=$1 ORDER BY id DESC LIMIT 200',[id]);
+    res.json({success:true,rows:q.rows});
+  }catch(e){res.status(500).json({success:false,error:e.message})}
+});
+app.post('/lzk/qty-changes/decision',async(req,res)=>{
+  const client=await pool.connect();
+  try{
+    const actor=await getAuthenticatedFtUser(req,client);
+    if(!actor)return lzkQtyError(res,401,'AUTH_REQUIRED');
+    const login=String(actor.login).trim().toLowerCase();
+    if(login!==LZK_QTY_APPROVER)return lzkQtyError(res,403,'KARLYGASH_ONLY');
+    const id=Number(req.body?.change_id),approve=req.body?.approve;
+    if(!Number.isSafeInteger(id)||id<=0||typeof approve!=='boolean')return lzkQtyError(res,400,'INVALID_DECISION');
+    await client.query('BEGIN');
+    const change=(await client.query(`SELECT * FROM lzk.request_qty_changes WHERE id=$1 FOR UPDATE`,[id])).rows[0];
+    if(!change||change.status!=='PENDING'){await client.query('ROLLBACK');return lzkQtyError(res,409,'NOT_PENDING');}
+    const row=await lzkQtySnapshot(client,change.idzlzk);
+    if(!row||Number(row.fact_qty)!==Number(change.previous_qty)){
+      await client.query('ROLLBACK');return lzkQtyError(res,409,'QTY_CHANGED_SINCE_REQUEST');
+    }
+    if(approve){await client.query(`UPDATE lzk.requests SET fact_qty=$2,updated_at=now() WHERE idzlzk=$1`,[change.idzlzk,change.proposed_qty]);}
+    const updated=await client.query(`UPDATE lzk.request_qty_changes SET status=$2,decided_by=$3,decided_at=now(),decision_note=$4 WHERE id=$1 RETURNING *`,[id,approve?'APPROVED':'REJECTED',login,String(req.body?.note||'').trim().slice(0,1000)]);
+    await client.query('COMMIT');
+    res.json({success:true,change:updated.rows[0],limit_remaining_after:Number(row.limit_qty)-Number(row.used_qty)+(approve?Number(row.fact_qty)-Number(change.proposed_qty):0)});
+  }catch(e){try{await client.query('ROLLBACK')}catch(_){}console.error('LZK QTY DECISION',e);res.status(500).json({success:false,error:e.message})}
+  finally{client.release()}
 });
 
 app.post("/lzk/requests/qty", async (req, res) => {
