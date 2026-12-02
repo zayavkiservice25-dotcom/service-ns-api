@@ -12083,6 +12083,7 @@ async function lzkQtySnapshot(db, idzlzk){
   const row=await db.query(`
     SELECT r.idzlzk,r.idlzk,r.initiator,r.fact_qty,r.initial_qty,r.pto_status,
       COALESCE(l.plan_qty,0) AS limit_qty,
+      COALESCE(l.fact_received,0) AS approved_without_lzk,
       COALESCE((SELECT SUM(COALESCE(r2.fact_qty,0))
         FROM lzk.requests r2 WHERE r2.idlzk=r.idlzk
         AND lower(trim(COALESCE(r2.pto_status,''))) IN ('согласован','согласовано')),0) AS used_qty
@@ -12092,6 +12093,36 @@ async function lzkQtySnapshot(db, idzlzk){
   `,[idzlzk]);
   return row.rows[0]||null;
 }
+// Текущий остаток лимита по ЗЛЗК: защищённый источник для окна изменения количества.
+app.get('/lzk/qty-changes/snapshot',async(req,res)=>{
+  try {
+    const actor=await getAuthenticatedFtUser(req);
+    if(!actor)return lzkQtyError(res,401,'AUTH_REQUIRED');
+    const id=String(req.query.idzlzk||'').trim().toUpperCase();
+    if(!/^ZLZK\d+$/.test(id))return lzkQtyError(res,400,'INVALID_ID');
+    const q=await pool.query(`
+      SELECT r.idzlzk,r.initiator,r.fact_qty,r.initial_qty,r.pto_status,
+             l.idlzk, l.plan_qty, l.fact_received,
+             COALESCE((SELECT SUM(COALESCE(x.fact_qty,0))
+               FROM lzk.requests x WHERE x.idlzk=r.idlzk
+                 AND lower(trim(COALESCE(x.pto_status,''))) IN ('согласован','согласовано')),0) AS approved_qty
+      FROM lzk.requests r
+      LEFT JOIN lzk.limits l ON l.idlzk=r.idlzk
+      WHERE r.idzlzk=$1 LIMIT 1
+    `,[id]);
+    const row=q.rows[0];
+    if(!row)return lzkQtyError(res,404,'ZLZK_NOT_FOUND');
+    const login=String(actor.login||'').trim().toLowerCase();
+    if(login!==LZK_QTY_APPROVER&&login!==String(row.initiator||'').trim().toLowerCase())
+      return lzkQtyError(res,403,'NO_RIGHTS');
+    if(!row.idlzk||row.plan_qty==null||row.fact_received==null)
+      return lzkQtyError(res,409,'LIMIT_DATA_MISSING');
+    const remaining=Number(row.plan_qty)-Number(row.fact_received)-Number(row.approved_qty);
+    res.json({success:true,idzlzk:id,initial_qty:row.initial_qty??row.fact_qty,
+      current_qty:row.fact_qty,limit_remaining_before:remaining,
+      plan_qty:row.plan_qty,approved_without_lzk:row.fact_received,approved_via_lzk:row.approved_qty});
+  } catch(e) {console.error('LZK QTY SNAPSHOT',e);res.status(500).json({success:false,error:e.message});}
+});
 app.post('/lzk/qty-changes/submit',async(req,res)=>{
   const client=await pool.connect();
   try {
@@ -12128,8 +12159,8 @@ app.post('/lzk/qty-changes/submit',async(req,res)=>{
     if(auto)await client.query('UPDATE lzk.requests SET fact_qty=$2,updated_at=now() WHERE idzlzk=$1',[id,qty]);
     await client.query('COMMIT');
     res.json({success:true,change:saved.rows[0],
-      limit_remaining_before:Number(r.limit_qty)-Number(r.used_qty),
-      limit_remaining_after_approval:Number(r.limit_qty)-Number(r.used_qty)+Number(r.fact_qty)-qty});
+      limit_remaining_before:Number(r.limit_qty)-Number(r.approved_without_lzk)-Number(r.used_qty),
+      limit_remaining_after_approval:Number(r.limit_qty)-Number(r.approved_without_lzk)-Number(r.used_qty)+Number(r.fact_qty)-qty});
   }catch(e){try{await client.query('ROLLBACK')}catch(_){}console.error('LZK QTY SUBMIT',e);res.status(500).json({success:false,error:e.code==='23505'?'CHANGE_ALREADY_PENDING':e.message})}
   finally{client.release()}
 });
@@ -12140,9 +12171,10 @@ app.get('/lzk/qty-changes/pending',async(req,res)=>{
     if(String(actor.login).trim().toLowerCase()!==LZK_QTY_APPROVER)return lzkQtyError(res,403,'KARLYGASH_ONLY');
     const q=await pool.query(`
       SELECT c.*,r.object_name,r.material_name,r.unit,l.plan_qty AS limit_qty,
+       COALESCE(l.fact_received,0) AS approved_without_lzk,
        COALESCE((SELECT SUM(COALESCE(x.fact_qty,0)) FROM lzk.requests x WHERE x.idlzk=c.idlzk AND lower(trim(COALESCE(x.pto_status,''))) IN ('согласован','согласовано')),0) AS used_qty,
-       COALESCE(l.plan_qty,0)-COALESCE((SELECT SUM(COALESCE(x.fact_qty,0)) FROM lzk.requests x WHERE x.idlzk=c.idlzk AND lower(trim(COALESCE(x.pto_status,''))) IN ('согласован','согласовано')),0) AS current_remaining,
-       COALESCE(l.plan_qty,0)-COALESCE((SELECT SUM(COALESCE(x.fact_qty,0)) FROM lzk.requests x WHERE x.idlzk=c.idlzk AND lower(trim(COALESCE(x.pto_status,''))) IN ('согласован','согласовано')),0)+c.previous_qty-c.proposed_qty AS proposed_remaining
+       COALESCE(l.plan_qty,0)-COALESCE(l.fact_received,0)-COALESCE((SELECT SUM(COALESCE(x.fact_qty,0)) FROM lzk.requests x WHERE x.idlzk=c.idlzk AND lower(trim(COALESCE(x.pto_status,''))) IN ('согласован','согласовано')),0) AS current_remaining,
+       COALESCE(l.plan_qty,0)-COALESCE(l.fact_received,0)-COALESCE((SELECT SUM(COALESCE(x.fact_qty,0)) FROM lzk.requests x WHERE x.idlzk=c.idlzk AND lower(trim(COALESCE(x.pto_status,''))) IN ('согласован','согласовано')),0)+c.previous_qty-c.proposed_qty AS proposed_remaining
       FROM lzk.request_qty_changes c JOIN lzk.requests r ON r.idzlzk=c.idzlzk
       LEFT JOIN lzk.limits l ON l.idlzk=c.idlzk
       WHERE c.status='PENDING' ORDER BY c.requested_at ASC,c.id ASC LIMIT 500
