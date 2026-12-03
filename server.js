@@ -3009,14 +3009,14 @@ function getDivisionPayRule(login) {
   if (lg === "s_zhasulan") {
     return {
       mode: "only",
-      divisions: ["СК Жилой дом", "Smart Estate", "Sapa asphalt"]
+      divisions: ["СК Жилой дом", "ИП КСС", "Smart Estate", "Sapa asphalt"]
     };
   }
 
   if (lg === "k_arailym") {
     return {
       mode: "except",
-      divisions: ["СК Жилой дом", "Smart Estate", "Sapa asphalt"]
+      divisions: ["СК Жилой дом", "ИП КСС", "Smart Estate", "Sapa asphalt"]
     };
   }
 
@@ -8936,7 +8936,7 @@ app.post("/request-items-paid-bulk", async (req, res) => {
       throw new Error("Не все выбранные строки найдены в заявке");
     }
 
-    const ZHASULAN_DIVISIONS = new Set(["СК Жилой дом", "Smart Estate", "Sapa asphalt"]);
+    const ZHASULAN_DIVISIONS = new Set(["СК Жилой дом", "ИП КСС", "Smart Estate", "Sapa asphalt"]);
     const DELEGATED_DIVISIONS = new Set([...ZHASULAN_DIVISIONS]);
 
     const forbidden = divisionCheck.rows.filter(row => {
