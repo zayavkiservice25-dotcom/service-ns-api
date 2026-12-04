@@ -2402,6 +2402,7 @@ return res.json({
     role_ft: user.role_ft,
     role_hr: user.role_hr,
     role_lzk: user.role_lzk,
+    role_contracts: user.role_contracts,
     first_name: user.first_name,
     last_name: user.last_name
   }
@@ -2435,6 +2436,7 @@ SELECT
   role_ft,
   role_hr,
   role_lzk,
+  role_contracts,
   first_name,
   last_name,
   middle_name,
@@ -2480,6 +2482,7 @@ app.get("/employees", async (req, res) => {
         role_ft,
         role_hr,
         role_lzk,
+        role_contracts,
         is_active,
         created_at,
         login
@@ -2505,7 +2508,7 @@ app.post("/update-user-roles", async (req, res) => {
   const client = await pool.connect();
 
   try {
-    const { login, role_ft, role_hr, role_lzk, actor_login } = req.body || {};
+    const { login, role_ft, role_hr, role_lzk, role_contracts, actor_login } = req.body || {};
 
     const loginNorm = String(login || "").trim();
     const actorLoginNorm = String(actor_login || "").trim();
@@ -2513,6 +2516,11 @@ app.post("/update-user-roles", async (req, res) => {
     const newRoleFt = String(role_ft || "").trim().toLowerCase();
     const newRoleHr = String(role_hr || "").trim().toLowerCase();
     const newRoleLzk = String(role_lzk || "").trim().toLowerCase();
+    const requestedContracts = role_contracts === undefined ? undefined : String(role_contracts || "").trim().toLowerCase();
+    const allowedContracts = ["init", "law", "lawhead", "snab", "pto", "mech", "acc", "rp", "lzk", "peo", "dirb", "dir", "fin", "admin", "obs"];
+    const authenticated = await getAuthenticatedFtUserOrLogin(req, actorLoginNorm, client);
+    if (!authenticated || String(authenticated.login).trim().toLowerCase() !== "admin") return res.status(403).json({success:false,message:"Требуется подтвержденная сессия администратора"});
+    if (requestedContracts && !allowedContracts.includes(requestedContracts)) return res.status(400).json({success:false,message:"Недопустимая роль договоров"});
 
     const allowedRoles = [
   "initiator",
@@ -2552,7 +2560,7 @@ app.post("/update-user-roles", async (req, res) => {
     await client.query("BEGIN");
 
     const actorRes = await client.query(`
-      SELECT id, login, role_ft, role_hr, role_lzk
+      SELECT id, login, role_ft, role_hr, role_lzk, role_contracts
       FROM public.users
       WHERE lower(trim(login)) = lower(trim($1))
       LIMIT 1
@@ -2578,10 +2586,10 @@ app.post("/update-user-roles", async (req, res) => {
     }
 
     const userRes = await client.query(`
-      SELECT id, login, role_ft, role_hr, role_lzk
+      SELECT id, login, role_ft, role_hr, role_lzk, role_contracts
       FROM public.users
       WHERE lower(trim(login)) = lower(trim($1))
-      LIMIT 1
+      LIMIT 1 FOR UPDATE
     `, [loginNorm]);
 
     if (!userRes.rows.length) {
@@ -2597,11 +2605,13 @@ app.post("/update-user-roles", async (req, res) => {
     const oldRoleFt = String(user.role_ft || "").trim().toLowerCase();
     const oldRoleHr = String(user.role_hr || "").trim().toLowerCase();
     const oldRoleLzk = String(user.role_lzk || "").trim().toLowerCase();
+    const oldRoleContracts = String(user.role_contracts || "").trim().toLowerCase();
+    const newRoleContracts = requestedContracts === undefined ? oldRoleContracts : requestedContracts;
 
     if (
       oldRoleFt === newRoleFt &&
       oldRoleHr === newRoleHr &&
-      oldRoleLzk === newRoleLzk
+      oldRoleLzk === newRoleLzk && oldRoleContracts === newRoleContracts
     ) {
       await client.query("ROLLBACK");
       return res.json({
@@ -2612,7 +2622,8 @@ app.post("/update-user-roles", async (req, res) => {
           login: user.login,
           role_ft: user.role_ft,
           role_hr: user.role_hr,
-          role_lzk: user.role_lzk
+          role_lzk: user.role_lzk,
+          role_contracts: user.role_contracts
         }
       });
     }
@@ -2621,11 +2632,13 @@ app.post("/update-user-roles", async (req, res) => {
       UPDATE public.users
       SET role_ft = NULLIF($1, ''),
           role_hr = NULLIF($2, ''),
-          role_lzk = NULLIF($3, '')
-      WHERE lower(trim(login)) = lower(trim($4))
-      RETURNING id, login, role_ft, role_hr, role_lzk
-    `, [newRoleFt, newRoleHr, newRoleLzk, loginNorm]);
+          role_lzk = NULLIF($3, ''),
+          role_contracts = NULLIF($4, '')
+      WHERE lower(trim(login)) = lower(trim($5))
+      RETURNING id, login, role_ft, role_hr, role_lzk, role_contracts
+    `, [newRoleFt, newRoleHr, newRoleLzk, newRoleContracts, loginNorm]);
 
+    if (oldRoleFt !== newRoleFt || oldRoleHr !== newRoleHr || oldRoleLzk !== newRoleLzk) {
     await client.query(`
       INSERT INTO public.user_role_history
       (
@@ -2648,6 +2661,7 @@ app.post("/update-user-roles", async (req, res) => {
       oldRoleLzk || null,
       newRoleLzk
     ]);
+    }
 
     await client.query("COMMIT");
 
