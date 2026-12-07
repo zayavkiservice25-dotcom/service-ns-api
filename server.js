@@ -21621,16 +21621,23 @@ app.get('/contracts/requests',async(req,res)=>{
     const role=a.role_contracts;
     if(!contractsReadAll.includes(role)&&!contractsSubmitRoles.includes(role)) return res.status(403).json({success:false,message:'Нет доступа к заявкам'});
     const r=await pool.query(`SELECT * FROM contracts.requests WHERE status='submitted' AND ($1::boolean OR initiator_login=$2) ORDER BY id DESC`,[contractsReadAll.includes(role),a.login]);
-    res.set('Cache-Control','no-store').json({success:true,rows:r.rows.map(contractsRecord),user:{name:a.full_name,role}});
+    res.set('Cache-Control','no-store').json({success:true,rows:r.rows.map(contractsRecord),user:{name:a.full_name,role,login:a.login}});
   }catch(e){console.error('CONTRACTS LIST',e);res.status(500).json({success:false,message:'Ошибка загрузки заявок'});}
 });
 app.post('/contracts/requests',async(req,res)=>{
-  let db, driveToken, committed=false; const uploadedIds=[];
+  let db;
   try{
     db=await pool.connect(); const a=await contractsActor(req,db);
     if(!a) return res.status(401).json({success:false,message:'Войдите в систему'});
     if(!contractsSubmitRoles.includes(a.role_contracts)) return res.status(403).json({success:false,message:'Нет права создавать заявки'});
-    const b=req.body||{}, f=b.record||{}, files=Array.isArray(b.files)?b.files:[];
+    const secret=String(process.env.CONTRACTS_GAS_SECRET||'');
+    if(secret.length<32) return res.status(503).json({success:false,message:'Не настроен CONTRACTS_GAS_SECRET на Render'});
+    const raw=req.body?.signedPayload, sig=String(req.get('X-Contracts-Signature')||'');
+    if(typeof raw!=='string'||! /^[a-f0-9]{64}$/.test(sig)) return res.status(403).json({success:false,message:'Требуется загрузка через Google Apps Script'});
+    const expected=crypto.createHmac('sha256',secret).update(raw,'utf8').digest('hex');
+    if(!crypto.timingSafeEqual(Buffer.from(sig,'hex'),Buffer.from(expected,'hex'))) return res.status(403).json({success:false,message:'Неверная подпись загрузки'});
+    const b=JSON.parse(raw); if(b.login!==a.login||Math.abs(Date.now()-Number(b.ts))>300000||!Number.isFinite(Number(b.ts)))return res.status(403).json({success:false,message:'Подпись устарела или не соответствует аккаунту'});
+    const f=b.record||{}, files=Array.isArray(b.files)?b.files:[];
     const str=(k)=>String(f[k]??'').trim();
     const fail=(message)=>res.status(400).json({success:false,message});
     if(!['sub','sup','rent','kpt','prem','srv','nontyp'].includes(str('type'))||!str('obj')||!str('subj')||!str('party')||!Number.isFinite(Number(f.sum))||Number(f.sum)<=0||Number(f.sum)>=1e16||!/^\d{4}-\d{2}-\d{2}$/.test(str('term'))||!Number.isFinite(Date.parse(str('term')))||!['lzk','obj','task','opex','subc','emerg'].includes(str('basis'))||!['kp1','kp3','frame','single'].includes(str('cp'))||!['too','ip'].includes(str('form'))) return fail('Проверьте обязательные поля заявки');
@@ -21638,11 +21645,10 @@ app.post('/contracts/requests',async(req,res)=>{
     if(files.length>40) return fail('Не более 40 файлов');
     let total=0; const clean=[];
     for(const x of files){
-      if(!/^(basis|cp|rnew|cd:(reg|head|poa|vat|gsl|cert|tp|tpo|enc|own|rek))$/.test(x.key)||typeof x.data!=='string'||!/^[A-Za-z0-9+/]*={0,2}$/.test(x.data)||!x.data.length||x.data.length%4!==0) return fail('Некорректный файл');
-      const bytes=Buffer.from(x.data,'base64'); total+=bytes.length;
-      if(total>10*1024*1024) return fail('Общий размер файлов не более 10 МБ');
-      const name=String(x.name||'').slice(0,250); if(!name) return fail('Нет имени файла');
-      clean.push({key:x.key,name,data:x.data});
+      if(!/^(basis|cp|rnew|cd:(reg|head|poa|vat|gsl|cert|tp|tpo|enc|own|rek))$/.test(x.key)||! /^[A-Za-z0-9_-]{10,200}$/.test(String(x.driveId||''))||!Number.isSafeInteger(x.size)||x.size<=0)return fail('Некорректный файл');
+      total+=x.size; if(total>10*1024*1024)return fail('Общий размер файлов не более 10 МБ');
+      const name=String(x.name||'').slice(0,250); if(!name)return fail('Нет имени файла');
+      clean.push({key:x.key,name,driveId:x.driveId});
     }
     const count=k=>clean.filter(x=>x.key===k).length;
     if(str('basis')!=='subc'&&!count('basis'))return fail('Прикрепите основание');
@@ -21654,30 +21660,24 @@ app.post('/contracts/requests',async(req,res)=>{
     const day=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Almaty',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date()); const date=Object.fromEntries(day.map(p=>[p.type,p.value])); const today=date.year+'-'+date.month+'-'+date.day;
     const rec={}; for(const k of ['type','sub','obj','urg','party','bin','phone','email','subj','vat','term','conds','basis','grp','ref','refNote','form','cp','cpNote'])rec[k]=str(k).slice(0,10000);
     Object.assign(rec,{sum:Number(f.sum),paid:f.paid===true&&str('basis')==='opex',d:today,okDate:today,dept:'',demo:false,steps:[],files:[],basisFiles:[],cpFiles:[],cdocs:{},hist:[today+' · '+a.full_name+': заявка подана → передана юристу']});
-    const folder=String(process.env.GOOGLE_CONTRACTS_FOLDER_ID||'').trim();
-    if(clean.length && !folder) return res.status(503).json({success:false,message:'Не настроена папка GOOGLE_CONTRACTS_FOLDER_ID'});
-    if(clean.length) driveToken=await kedoDriveGoogleToken_();
     await db.query('BEGIN');
     const seq=await db.query("SELECT nextval('contracts.request_no_seq') AS n"); const no='ЗД-'+date.year+'-'+String(seq.rows[0].n).padStart(3,'0');
     const ins=await db.query(`INSERT INTO contracts.requests(request_no,initiator_login,initiator_name,contract_type,contract_subtype,object_code,contractor,contractor_bin,contractor_form,subject,amount,vat,urgency,basis_type,basis_note,conditions,cp_type,cp_note,contractor_email,contractor_phone,deadline,status,submitted_at,extra_data) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,'submitted',now(),$22) RETURNING id`,[no,a.login,a.full_name,rec.type,rec.sub,rec.obj,rec.party,rec.bin,rec.form,rec.subj,rec.sum,rec.vat,rec.urg,rec.basis,rec.refNote,rec.conds,rec.cp,rec.cpNote,rec.email,rec.phone,rec.term,JSON.stringify(rec)]);
-    for(const x of clean){const drive=await hrDriveMultipart_(driveToken,no+' - '+x.name,'application/octet-stream',Buffer.from(x.data,'base64'),'application/octet-stream',folder); if(!drive.id)throw new Error('CONTRACTS_DRIVE_ID_MISSING'); uploadedIds.push(drive.id); const url='https://drive.google.com/file/d/'+drive.id+'/view'; const fr=await db.query(`INSERT INTO contracts.request_files(request_id,file_type,file_name,file_url,uploaded_by) VALUES($1,$2,$3,$4,$5) RETURNING id`,[ins.rows[0].id,x.key,x.name,url,a.login]); const item={name:x.name,fileId:String(fr.rows[0].id),ver:1,who:a.full_name,date:today}; if(x.key.startsWith('cd:'))(rec.cdocs[x.key.slice(3)]??=[]).push(item); else rec[({basis:'basisFiles',cp:'cpFiles',rnew:'files'})[x.key]].push(item);}
-    await db.query('UPDATE contracts.requests SET extra_data=$2 WHERE id=$1',[ins.rows[0].id,JSON.stringify(rec)]); await db.query('COMMIT'); committed=true;
+    for(const x of clean){const url='https://drive.google.com/file/d/'+x.driveId+'/view'; const fr=await db.query(`INSERT INTO contracts.request_files(request_id,file_type,file_name,file_url,uploaded_by) VALUES($1,$2,$3,$4,$5) RETURNING id`,[ins.rows[0].id,x.key,x.name,url,a.login]); const item={name:x.name,fileId:String(fr.rows[0].id),ver:1,who:a.full_name,date:today}; if(x.key.startsWith('cd:'))(rec.cdocs[x.key.slice(3)]??=[]).push(item); else rec[({basis:'basisFiles',cp:'cpFiles',rnew:'files'})[x.key]].push(item);}
+    await db.query('UPDATE contracts.requests SET extra_data=$2 WHERE id=$1',[ins.rows[0].id,JSON.stringify(rec)]); await db.query('COMMIT');
     res.json({success:true,row:contractsRecord({extra_data:rec,request_no:no,initiator_name:a.full_name})});
-  }catch(e){if(db)await db.query('ROLLBACK').catch(()=>{});if(!committed && driveToken) for(const id of uploadedIds){try{const d=await fetch('https://www.googleapis.com/drive/v3/files/'+encodeURIComponent(id)+'?supportsAllDrives=true',{method:'DELETE',headers:{Authorization:'Bearer '+driveToken},signal:AbortSignal.timeout(15000)});if(!d.ok)console.error('CONTRACTS DRIVE CLEANUP',id,d.status);}catch(err){console.error('CONTRACTS DRIVE CLEANUP',id,err.message);}} console.error('CONTRACTS CREATE',e);res.status(500).json({success:false,message:'Не удалось сохранить заявку или загрузить файлы в Google Drive'});}finally{if(db)db.release();}
+  }catch(e){if(db)await db.query('ROLLBACK').catch(()=>{});console.error('CONTRACTS CREATE',e);res.status(500).json({success:false,message:'Ошибка записи заявки в PostgreSQL. Проверьте Render Logs'});}finally{if(db)db.release();}
 });
 app.get('/contracts/request-files/:id',async(req,res)=>{
   try{const a=await contractsActor(req);if(!a)return res.sendStatus(401);if(!/^\d+$/.test(req.params.id))return res.sendStatus(400);
   const r=await pool.query(`SELECT f.file_url FROM contracts.request_files f JOIN contracts.requests r ON r.id=f.request_id WHERE f.id=$1 AND ($2::boolean OR r.initiator_login=$3)`,[req.params.id,contractsReadAll.includes(a.role_contracts),a.login]);
   if(!r.rowCount||(!contractsReadAll.includes(a.role_contracts)&&!contractsSubmitRoles.includes(a.role_contracts)))return res.sendStatus(404);
   const url=String(r.rows[0].file_url||'');
-  res.set('Cache-Control','no-store').type('application/octet-stream');
-  if(url.startsWith('data:application/octet-stream;base64,'))return res.send(Buffer.from(url.split(',')[1],'base64'));
+  res.set('Cache-Control','no-store');
+  if(url.startsWith('data:application/octet-stream;base64,'))return res.json({success:true,data:url.split(',')[1],mime:'application/octet-stream'});
   const match=/^https:\/\/drive\.google\.com\/file\/d\/([A-Za-z0-9_-]+)\/view$/.exec(url);
   if(!match)return res.sendStatus(404);
-  const token=await kedoDriveGoogleToken_();
-  const file=await fetch('https://www.googleapis.com/drive/v3/files/'+encodeURIComponent(match[1])+'?alt=media&supportsAllDrives=true',{headers:{Authorization:'Bearer '+token},signal:AbortSignal.timeout(65000)});
-  if(!file.ok)return res.sendStatus(502);
-  return res.send(Buffer.from(await file.arrayBuffer()));
+  return res.json({success:true,driveId:match[1]});
   }catch(e){console.error('CONTRACTS FILE',e);res.sendStatus(500);}
 });
 
