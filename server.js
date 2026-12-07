@@ -21613,14 +21613,14 @@ async function contractsActor(req, db=pool) {
 const contractsSubmitRoles=['init','rp','snab','pto','mech','admin'];
 const contractsReadAll=['law','lawhead','admin'];
 function contractsRecord(row) {
-  return {...row.extra_data,id:row.request_no,init:row.initiator_name,st:'ok',conId:'',steps:[]};
+  return {...row.extra_data,id:row.request_no,init:row.initiator_name,st:({submitted:'ok',in_progress:'work',returned:'ret',rejected:'rej'})[row.status]||'ok',lawyerLogin:row.lawyer_login||'',conId:'',steps:[]};
 }
 app.get('/contracts/requests',async(req,res)=>{
   try {
     const a=await contractsActor(req); if(!a) return res.status(401).json({success:false,message:'Войдите в систему'});
     const role=a.role_contracts;
     if(!contractsReadAll.includes(role)&&!contractsSubmitRoles.includes(role)) return res.status(403).json({success:false,message:'Нет доступа к заявкам'});
-    const r=await pool.query(`SELECT * FROM contracts.requests WHERE status='submitted' AND ($1::boolean OR initiator_login=$2) ORDER BY id DESC`,[contractsReadAll.includes(role),a.login]);
+    const r=await pool.query(`SELECT * FROM contracts.requests WHERE status IN ('submitted','in_progress','returned','rejected') AND ($1::boolean OR initiator_login=$2) ORDER BY id DESC`,[contractsReadAll.includes(role),a.login]);
     res.set('Cache-Control','no-store').json({success:true,rows:r.rows.map(contractsRecord),user:{name:a.full_name,role,login:a.login}});
   }catch(e){console.error('CONTRACTS LIST',e);res.status(500).json({success:false,message:'Ошибка загрузки заявок'});}
 });
@@ -21668,6 +21668,35 @@ app.post('/contracts/requests',async(req,res)=>{
     res.json({success:true,row:contractsRecord({extra_data:rec,request_no:no,initiator_name:a.full_name})});
   }catch(e){if(db)await db.query('ROLLBACK').catch(()=>{});console.error('CONTRACTS CREATE',e);res.status(500).json({success:false,message:'Ошибка записи заявки в PostgreSQL. Проверьте Render Logs'});}finally{if(db)db.release();}
 });
+// Lawyer decisions: atomic status transition and audit history.
+app.post('/contracts/requests/:no/decision', async(req,res)=>{
+  let db, tx=false;
+  try {
+    db=await pool.connect(); const a=await contractsActor(req,db);
+    if(!a) return res.status(401).json({success:false,message:'Войдите в систему'});
+    if(!contractsReadAll.includes(a.role_contracts)) return res.status(403).json({success:false,message:'Нет права принимать решение'});
+    const no=String(req.params.no||'');
+    const action=String(req.body?.action||'');
+    const comment=String(req.body?.comment||'').trim();
+    const transitions={take:['in_progress','взял в работу'],return:['returned','вернул на доработку'],reject:['rejected','отклонил']};
+    if(!Object.hasOwn(transitions,action)||comment.length>4000||(action!=='take'&&!comment)||!/^ЗД-\d{4}-\d+$/.test(no))return res.status(400).json({success:false,message:'Проверьте действие и комментарий (до 4000 символов)'});
+    await db.query('BEGIN'); tx=true;
+    const q=await db.query('SELECT * FROM contracts.requests WHERE request_no=$1 FOR UPDATE',[no]);
+    if(!q.rowCount){await db.query('ROLLBACK');tx=false;return res.status(404).json({success:false,message:'Заявка не найдена'});}
+    const r=q.rows[0];
+    if(r.status!=='submitted'){await db.query('ROLLBACK');tx=false;return res.status(409).json({success:false,message:'Решение по заявке уже принято. Обновите страницу.'});}
+    const [status,label]=transitions[action];
+    const rec={...r.extra_data}; const when=new Date();
+    const stamp=new Intl.DateTimeFormat('ru-RU',{timeZone:'Asia/Almaty',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).format(when);
+    rec.hist=[...(Array.isArray(rec.hist)?rec.hist:[]),stamp+' · '+a.full_name+': '+label+(comment?' — «'+comment+'»':'')];
+    rec.retNote=action==='take'?'':comment; rec.lawyer=a.full_name;
+    const updated=await db.query('UPDATE contracts.requests SET status=$2, lawyer_login=$3, updated_at=now(), extra_data=$4::jsonb WHERE id=$1 RETURNING *',[r.id,status,a.login,JSON.stringify(rec)]);
+    await db.query('INSERT INTO contracts.request_history(request_id,old_status,new_status,action,actor_login,actor_name,comment) VALUES($1,$2,$3,$4,$5,$6,$7)',[r.id,r.status,status,action,a.login,a.full_name,comment]);
+    await db.query('COMMIT');tx=false;
+    res.set('Cache-Control','no-store').json({success:true,row:contractsRecord(updated.rows[0])});
+  }catch(e){if(db&&tx)await db.query('ROLLBACK').catch(()=>{});console.error('CONTRACTS DECISION',e);res.status(500).json({success:false,message:'Не удалось сохранить решение. Проверьте Render Logs'});}finally{if(db)db.release();}
+});
+
 app.get('/contracts/request-files/:id',async(req,res)=>{
   try{const a=await contractsActor(req);if(!a)return res.sendStatus(401);if(!/^\d+$/.test(req.params.id))return res.sendStatus(400);
   const r=await pool.query(`SELECT f.file_url FROM contracts.request_files f JOIN contracts.requests r ON r.id=f.request_id WHERE f.id=$1 AND ($2::boolean OR r.initiator_login=$3)`,[req.params.id,contractsReadAll.includes(a.role_contracts),a.login]);
