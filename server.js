@@ -4357,6 +4357,7 @@ app.get("/request-list", async (req, res) => {
       login === "t_serik" ||
       login === "k_arailym" ||
       login === "zh_elena" ||
+      login === "e_muhtar" ||
       roleFt === "admin" ||
       roleFt === "админ" ||
       roleFt === "administrator"
