@@ -21619,9 +21619,9 @@ app.get('/contracts/requests',async(req,res)=>{
   try {
     const a=await contractsActor(req); if(!a) return res.status(401).json({success:false,message:'Войдите в систему'});
     const role=a.role_contracts;
-    if(!contractsReadAll.includes(role)&&!contractsSubmitRoles.includes(role)) return res.status(403).json({success:false,message:'Нет доступа к заявкам'});
+    if(!contractsReadAll.includes(role)&&!contractsSubmitRoles.includes(role)&&!['acc','dirb','dir','fin'].includes(role)) return res.status(403).json({success:false,message:'Нет доступа к заявкам'});
     const r=await pool.query(`SELECT * FROM contracts.requests WHERE status IN ('submitted','in_progress','returned','rejected') AND ($1::boolean OR initiator_login=$2) ORDER BY id DESC`,[contractsReadAll.includes(role),a.login]);
-    const drafts=contractsReadAll.includes(role)?(await pool.query(`SELECT d.*,r.request_no,r.lawyer_login FROM contracts.draft_documents d JOIN contracts.requests r ON r.id=d.request_id WHERE r.lawyer_login=$1 AND r.status='in_progress'`,[a.login])).rows.map(contractsDraftRecord):[];
+    const drafts=(await pool.query(`SELECT d.*,r.request_no,r.lawyer_login FROM contracts.draft_documents d JOIN contracts.requests r ON r.id=d.request_id WHERE r.status='in_progress' AND (r.lawyer_login=$1 OR r.initiator_login=$1 OR EXISTS (SELECT 1 FROM contracts.draft_approvals ap WHERE ap.draft_id=d.id AND ap.revision=d.revision AND ap.approver_login=$1 AND ap.status IN ('pending','approved','returned','rejected')))`,[a.login])).rows.map(contractsDraftRecord);
     const rows=r.rows.map(contractsRecord);for(const row of rows){const d=drafts.find(x=>x.reqId===row.id);if(d)row.conId=d.id;}
     res.set('Cache-Control','no-store').json({success:true,rows,drafts,user:{name:a.full_name,role,login:a.login}});
   }catch(e){console.error('CONTRACTS LIST',e);res.status(500).json({success:false,message:'Ошибка загрузки заявок'});}
@@ -21701,8 +21701,8 @@ app.post('/contracts/requests/:no/decision', async(req,res)=>{
 
 app.get('/contracts/request-files/:id',async(req,res)=>{
   try{const a=await contractsActor(req);if(!a)return res.sendStatus(401);if(!/^\d+$/.test(req.params.id))return res.sendStatus(400);
-  const r=await pool.query(`SELECT f.file_url FROM contracts.request_files f JOIN contracts.requests r ON r.id=f.request_id WHERE f.id=$1 AND ($2::boolean OR r.initiator_login=$3) AND (f.file_type IS DISTINCT FROM 'contract_version' OR ($2::boolean AND r.lawyer_login=$3))`,[req.params.id,contractsReadAll.includes(a.role_contracts),a.login]);
-  if(!r.rowCount||(!contractsReadAll.includes(a.role_contracts)&&!contractsSubmitRoles.includes(a.role_contracts)))return res.sendStatus(404);
+  const r=await pool.query(`SELECT f.file_url FROM contracts.request_files f JOIN contracts.requests r ON r.id=f.request_id LEFT JOIN contracts.draft_documents d ON d.request_id=r.id WHERE f.id=$1 AND ((($2::boolean OR r.initiator_login=$3) AND (f.file_type IS DISTINCT FROM 'contract_version' OR r.lawyer_login=$3 OR r.initiator_login=$3)) OR EXISTS (SELECT 1 FROM contracts.draft_approvals ap WHERE ap.draft_id=d.id AND ap.revision=d.revision AND ap.approver_login=$3 AND ap.status IN ('pending','approved','returned','rejected')))`,[req.params.id,contractsReadAll.includes(a.role_contracts),a.login]);
+  if(!r.rowCount)return res.sendStatus(404);
   const url=String(r.rows[0].file_url||'');
   res.set('Cache-Control','no-store');
   if(url.startsWith('data:application/octet-stream;base64,'))return res.json({success:true,data:url.split(',')[1],mime:'application/octet-stream'});
@@ -21715,7 +21715,7 @@ app.get('/contracts/request-files/:id',async(req,res)=>{
 // Contract drafts: one draft per accepted request, editable by its assigned lawyer.
 const contractsDraftRoles=['law','lawhead','admin'];
 function contractsDraftRecord(r){
-  return {...r.data,id:'ЧД-'+r.request_no.slice(3),reqId:r.request_no,st:'work',revision:r.revision,lawyer:r.lawyer_name,steps:[],demo:false};
+  return {...r.data,id:'ЧД-'+r.request_no.slice(3),reqId:r.request_no,st:r.data.flowStatus||'work',revision:r.revision,lawyer:r.lawyer_name,lawyerLogin:r.lawyer_login,steps:r.data.flowSteps||[],demo:false};
 }
 function contractsDraftOwner(a,r){return contractsDraftRoles.includes(a.role_contracts)&&a.login===r.lawyer_login;}
 function contractsDraftText(v,n=10000){return String(v??'').slice(0,n);}
@@ -21757,14 +21757,14 @@ app.post('/contracts/drafts',async(req,res)=>{
   }catch(e){console.error('CONTRACTS DRAFT CREATE',e);res.status(500).json({success:false,message:'Не удалось создать черновик'});}finally{if(db){if(tx)await db.query('ROLLBACK').catch(()=>{});db.release();}}
 });
 app.get('/contracts/drafts/:no',async(req,res)=>{
-  try{const a=await contractsActor(req);if(!a)return res.sendStatus(401);const d=await contractsDraftQuery(pool,req.params.no);if(!d||!contractsDraftOwner(a,d)||d.request_status!=='in_progress')return res.status(404).json({success:false,message:'Черновик недоступен'});res.set('Cache-Control','no-store').json({success:true,draft:contractsDraftRecord(d),user:{login:a.login,role:a.role_contracts}});}catch(e){console.error('CONTRACTS DRAFT READ',e);res.status(500).json({success:false,message:'Ошибка чтения черновика'});}
+  try{const a=await contractsActor(req);if(!a)return res.sendStatus(401);const d=await contractsDraftQuery(pool,req.params.no);if(!d||!contractsDraftOwner(a,d)||d.request_status!=='in_progress'||!['work','ret'].includes(d.data.flowStatus||'work'))return res.status(404).json({success:false,message:'Черновик недоступен'});res.set('Cache-Control','no-store').json({success:true,draft:contractsDraftRecord(d),user:{login:a.login,role:a.role_contracts}});}catch(e){console.error('CONTRACTS DRAFT READ',e);res.status(500).json({success:false,message:'Ошибка чтения черновика'});}
 });
 app.post('/contracts/drafts/:no/save',async(req,res)=>{
   let db,tx=false;
   try{
     db=await pool.connect();const a=await contractsActor(req,db);if(!a)return res.sendStatus(401);
     await db.query('BEGIN');tx=true;const d=await contractsDraftQuery(db,req.params.no,true);
-    if(!d||!contractsDraftOwner(a,d)||d.request_status!=='in_progress')return res.status(403).json({success:false,message:'Черновик недоступен'});
+    if(!d||!contractsDraftOwner(a,d)||d.request_status!=='in_progress'||!['work','ret'].includes(d.data.flowStatus||'work'))return res.status(403).json({success:false,message:'Черновик недоступен для редактирования'});
     let b=req.body||{},links=[];
     if(b.signedPayload!==undefined){
       const secret=String(process.env.CONTRACTS_GAS_SECRET||''),raw=b.signedPayload,sig=String(req.get('X-Contracts-Signature')||'');
@@ -21777,10 +21777,53 @@ app.post('/contracts/drafts/:no/save',async(req,res)=>{
     const data=contractsDraftClean(b.data||{},d.data);const when=new Date();const today=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Almaty',year:'numeric',month:'2-digit',day:'2-digit'}).format(when);
     const ver=1+Math.max(0,...(data.files||[]).map(f=>Number(f.ver)||0));
     for(const f of links){const name=contractsDraftText(f.name,250);const q=await db.query('INSERT INTO contracts.request_files(request_id,file_type,file_name,file_url,uploaded_by) VALUES($1,$2,$3,$4,$5) RETURNING id',[d.request_id,'contract_version',name,'https://drive.google.com/file/d/'+f.driveId+'/view',a.login]);data.files.push({name,fileId:String(q.rows[0].id),ver,who:a.full_name,date:today,note:contractsDraftText(b.note,1000),doc:true,gen:f.generated===true});}
+    if(links.some(f=>f.generated===true))data.generatedRevision=d.revision+1;
     data.hist=[...(data.hist||[]),today+' · '+a.full_name+': '+(links.length?'загружена версия файла v'+ver:'сохранены данные черновика')];
     await db.query('UPDATE contracts.draft_documents SET data=$2::jsonb,revision=revision+1,updated_at=now() WHERE id=$1',[d.id,JSON.stringify(data)]);const out=await contractsDraftQuery(db,d.request_no);await contractsDraftSnapshot(db,out,a);
     await db.query('COMMIT');tx=false;res.json({success:true,draft:contractsDraftRecord(out)});
   }catch(e){console.error('CONTRACTS DRAFT SAVE',e);res.status(e.status||500).json({success:false,message:e.status?e.message:'Не удалось сохранить черновик'});}finally{if(db){if(tx)await db.query('ROLLBACK').catch(()=>{});db.release();}}
+});
+
+
+// Explicit pilot route. No production contract may bypass mandatory roles.
+app.post('/contracts/drafts/:no/workflow',async(req,res)=>{
+ let db,tx=false;
+ try{
+  db=await pool.connect();const a=await contractsActor(req,db);if(!a)return res.status(401).json({success:false,message:'Войдите в систему'});
+  const b=req.body||{},action=String(b.action||''),comment=String(b.comment||'').trim();
+  if(!['send','approve','return','reject'].includes(action)||comment.length>4000||(['return','reject'].includes(action)&&!comment))return res.status(400).json({success:false,message:'Проверьте действие и комментарий'});
+  await db.query('BEGIN');tx=true;const d=await contractsDraftQuery(db,req.params.no,true);
+  if(!d||d.request_status!=='in_progress')return res.status(404).json({success:false,message:'Договор недоступен'});
+  if(Number(b.revision)!==d.revision)return res.status(409).json({success:false,message:'Редакция изменилась. Обновите страницу'});
+  const data={...d.data},state=data.flowStatus||'work',stamp=new Date().toISOString(),day=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Almaty',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+  if(action==='send'){
+   if(!contractsDraftOwner(a,d)||!['work','ret'].includes(state))return res.status(403).json({success:false,message:'Нет права отправки'});
+   if(b.pilot!==true||d.request_no!=='ЗД-2026-001'||String(data.subj).trim().toUpperCase()!=='ТЕСТ')return res.status(400).json({success:false,message:'Пока доступен только тестовый маршрут ЗД-2026-001; постоянные правила не подключены'});
+   if(data.generatedRevision!==d.revision||!(data.files||[]).some(f=>f.gen))return res.status(400).json({success:false,message:'Сформируйте договор заново из сохраненных реквизитов, затем отправьте на согласование'});
+   const cleaned=contractsDraftClean(b.data||{},data);if(!require('util').isDeepStrictEqual(cleaned,data))return res.status(409).json({success:false,message:'Есть несохраненные изменения. Сформируйте договор заново'});
+   const users=(await db.query("SELECT login,role_contracts,concat_ws(' ',last_name,first_name,middle_name) AS name FROM public.users WHERE is_active=true AND login=ANY($1::text[])",[['k_marat','s_zhasulan']])).rows;
+   const route=[['k_marat','dirb','Директор по строительству'],['s_zhasulan','acc','Бухгалтерия']];
+   if(route.some(([login,role])=>!users.some(u=>u.login===login&&u.role_contracts===role)))return res.status(409).json({success:false,message:'Не назначен активный согласующий тестового маршрута'});
+   if((await db.query('SELECT 1 FROM contracts.draft_approvals WHERE draft_id=$1 AND revision=$2',[d.id,d.revision])).rowCount)return res.status(409).json({success:false,message:'Для повторной отправки сформируйте новую редакцию'});
+   data.flowSteps=[];
+   for(let i=0;i<route.length;i++){const [login,role,name]=route[i],u=users.find(x=>x.login===login);await db.query('INSERT INTO contracts.draft_approvals(draft_id,revision,step_no,role_code,approver_login,status,started_at) VALUES($1,$2,$3,$4,$5,$6,$7)',[d.id,d.revision,i+1,role,login,i===0?'pending':'waiting',i===0?stamp:null]);data.flowSteps.push({name,who:u.name,login,kind:'approve',st:i===0?'cur':'wait',since:i===0?day:'',lim:3,note:''});}
+   data.flowStatus='appr';data.pilot=true;
+  }else{
+   if(state!=='appr')return res.status(409).json({success:false,message:'Договор не на согласовании'});
+   const p=(await db.query("SELECT * FROM contracts.draft_approvals WHERE draft_id=$1 AND revision=$2 AND status='pending' FOR UPDATE",[d.id,d.revision])).rows[0];
+   if(!p||p.approver_login!==a.login||p.role_code!==a.role_contracts)return res.status(403).json({success:false,message:'Сейчас решение ожидается от другого сотрудника'});
+   const st={approve:'approved',return:'returned',reject:'rejected'}[action];
+   await db.query('UPDATE contracts.draft_approvals SET status=$2,comment=$3,decided_at=now() WHERE id=$1',[p.id,st,comment]);
+   const step=data.flowSteps[p.step_no-1];step.st={approve:'done',return:'ret',reject:'rej'}[action];step.date=day;step.note=comment;
+   if(action==='approve'){
+    const next=(await db.query("SELECT * FROM contracts.draft_approvals WHERE draft_id=$1 AND revision=$2 AND status='waiting' ORDER BY step_no LIMIT 1",[d.id,d.revision])).rows[0];
+    if(next){await db.query("UPDATE contracts.draft_approvals SET status='pending',started_at=now() WHERE id=$1",[next.id]);data.flowSteps[next.step_no-1].st='cur';data.flowSteps[next.step_no-1].since=day;}else data.flowStatus='agreed';
+   }else{data.flowStatus=action==='return'?'ret':'rejected';await db.query("UPDATE contracts.draft_approvals SET status='cancelled' WHERE draft_id=$1 AND revision=$2 AND status='waiting'",[d.id,d.revision]);}
+  }
+  data.hist=[...(data.hist||[]),stamp+' · '+a.full_name+': '+({send:'отправил по тестовому маршруту',approve:'согласовал',return:'вернул на доработку',reject:'отклонил'})[action]+(comment?' — '+comment:'')];
+  await db.query('UPDATE contracts.draft_documents SET data=$2::jsonb,updated_at=now() WHERE id=$1',[d.id,JSON.stringify(data)]);
+  await db.query('COMMIT');tx=false;res.json({success:true,draft:contractsDraftRecord({...d,data})});
+ }catch(e){console.error('CONTRACTS WORKFLOW',e);res.status(e.status||500).json({success:false,message:e.status?e.message:'Ошибка согласования. Проверьте Render Logs'});}finally{if(db){if(tx)await db.query('ROLLBACK').catch(()=>{});db.release();}}
 });
 
 app.listen(PORT, () => console.log("Server started on port " + PORT));
