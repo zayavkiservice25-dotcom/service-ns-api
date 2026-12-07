@@ -2517,7 +2517,7 @@ app.post("/update-user-roles", async (req, res) => {
     const newRoleHr = String(role_hr || "").trim().toLowerCase();
     const newRoleLzk = String(role_lzk || "").trim().toLowerCase();
     const requestedContracts = role_contracts === undefined ? undefined : String(role_contracts || "").trim().toLowerCase();
-    const allowedContracts = ["init", "law", "lawhead", "snab", "pto", "mech", "acc", "rp", "lzk", "peo", "dirb", "dir", "fin", "admin", "obs"];
+    const allowedContracts = ["init", "law", "snab", "pto", "mech", "acc", "rp", "dirb", "dir", "fin", "admin", "obs"];
     const authenticated = await getAuthenticatedFtUserOrLogin(req, actorLoginNorm, client);
     if (!authenticated || String(authenticated.login).trim().toLowerCase() !== "admin") return res.status(403).json({success:false,message:"Требуется подтвержденная сессия администратора"});
     if (requestedContracts && !allowedContracts.includes(requestedContracts)) return res.status(400).json({success:false,message:"Недопустимая роль договоров"});
@@ -21611,7 +21611,7 @@ async function contractsActor(req, db=pool) {
   return r.rows[0] || null;
 }
 const contractsSubmitRoles=['init','rp','snab','pto','mech','admin'];
-const contractsReadAll=['law','lawhead','admin'];
+const contractsReadAll=['law','admin'];
 function contractsRecord(row) {
   return {...row.extra_data,id:row.request_no,init:row.initiator_name,st:({submitted:'ok',in_progress:'work',returned:'ret',rejected:'rej'})[row.status]||'ok',lawyerLogin:row.lawyer_login||'',conId:'',steps:[]};
 }
@@ -21622,6 +21622,7 @@ app.get('/contracts/requests',async(req,res)=>{
     if(!contractsReadAll.includes(role)&&!contractsSubmitRoles.includes(role)&&!['acc','dirb','dir','fin'].includes(role)) return res.status(403).json({success:false,message:'Нет доступа к заявкам'});
     const r=await pool.query(`SELECT * FROM contracts.requests WHERE status IN ('submitted','in_progress','returned','rejected') AND ($1::boolean OR initiator_login=$2) ORDER BY id DESC`,[contractsReadAll.includes(role),a.login]);
     const drafts=(await pool.query(`SELECT d.*,r.request_no,r.lawyer_login FROM contracts.draft_documents d JOIN contracts.requests r ON r.id=d.request_id WHERE r.status='in_progress' AND (r.lawyer_login=$1 OR r.initiator_login=$1 OR EXISTS (SELECT 1 FROM contracts.draft_approvals ap WHERE ap.draft_id=d.id AND ap.revision=d.revision AND ap.approver_login=$1 AND ap.status IN ('pending','approved','returned','rejected')))`,[a.login])).rows.map(contractsDraftRecord);
+    if(contractsDraftRoles.includes(role)){for(const d of drafts){if(['work','ret'].includes(d.st)&&Object.hasOwn(contractsSubjectCodes,d.type))d.routePreview=await contractsRoute(pool,d);}}
     const rows=r.rows.map(contractsRecord);for(const row of rows){const d=drafts.find(x=>x.reqId===row.id);if(d)row.conId=d.id;}
     res.set('Cache-Control','no-store').json({success:true,rows,drafts,user:{name:a.full_name,role,login:a.login}});
   }catch(e){console.error('CONTRACTS LIST',e);res.status(500).json({success:false,message:'Ошибка загрузки заявок'});}
@@ -21713,7 +21714,7 @@ app.get('/contracts/request-files/:id',async(req,res)=>{
 });
 
 // Contract drafts: one draft per accepted request, editable by its assigned lawyer.
-const contractsDraftRoles=['law','lawhead','admin'];
+const contractsDraftRoles=['law','admin'];
 function contractsDraftRecord(r){
   return {...r.data,id:'ЧД-'+r.request_no.slice(3),reqId:r.request_no,st:r.data.flowStatus||'work',revision:r.revision,lawyer:r.lawyer_name,lawyerLogin:r.lawyer_login,steps:r.data.flowSteps||[],demo:false};
 }
@@ -21726,6 +21727,7 @@ function contractsDraftClean(input,old){
     const v=input[k];if(v===''){x[k]='';continue;}const n=Number(v);
     if(!Number.isFinite(n)||n<0||n>=1e16||(k==='advance'&&n>100)) throw Object.assign(new Error('Некорректное числовое поле: '+k),{status:400});x[k]=n;
   }
+  if(old.num && x.numCode!==old.numCode) throw Object.assign(new Error('Шифр предмета уже закреплен за номером договора'),{status:409});
   if(input.cpChk&&typeof input.cpChk==='object')x.cpChk={reg:input.cpChk.reg===true,tax:input.cpChk.tax===true,fake:input.cpChk.fake===true};
   return x;
 }
@@ -21778,6 +21780,7 @@ app.post('/contracts/drafts/:no/save',async(req,res)=>{
     const ver=1+Math.max(0,...(data.files||[]).map(f=>Number(f.ver)||0));
     for(const f of links){const name=contractsDraftText(f.name,250);const q=await db.query('INSERT INTO contracts.request_files(request_id,file_type,file_name,file_url,uploaded_by) VALUES($1,$2,$3,$4,$5) RETURNING id',[d.request_id,'contract_version',name,'https://drive.google.com/file/d/'+f.driveId+'/view',a.login]);data.files.push({name,fileId:String(q.rows[0].id),ver,who:a.full_name,date:today,note:contractsDraftText(b.note,1000),doc:true,gen:f.generated===true});}
     if(links.some(f=>f.generated===true))data.generatedRevision=d.revision+1;
+    if(links.length&&data.type==='nontyp'&&data.num)data.uploadedRevision=d.revision+1;
     data.hist=[...(data.hist||[]),today+' · '+a.full_name+': '+(links.length?'загружена версия файла v'+ver:'сохранены данные черновика')];
     await db.query('UPDATE contracts.draft_documents SET data=$2::jsonb,revision=revision+1,updated_at=now() WHERE id=$1',[d.id,JSON.stringify(data)]);const out=await contractsDraftQuery(db,d.request_no);await contractsDraftSnapshot(db,out,a);
     await db.query('COMMIT');tx=false;res.json({success:true,draft:contractsDraftRecord(out)});
@@ -21785,7 +21788,40 @@ app.post('/contracts/drafts/:no/save',async(req,res)=>{
 });
 
 
-// Explicit pilot route. No production contract may bypass mandatory roles.
+const contractsRoleNames={snab:'Руководитель снабжения',pto:'Руководитель ПТО',mech:'Главный механик',rp:'Руководитель проекта',fin:'Финансы',dirb:'Директор по строительству',acc:'Бухгалтерия'};
+const contractsSubjectCodes={sub:'SP',sup:'P',rent:'UT',kpt:'KP',prem:'AP',srv:'U',nontyp:''};
+const contractsObjectCodes={"01-М": "ZG", "02-М": "AGZ", "03-М": "KOK", "04-М": "ALM", "05-М": "ES", "06-Д": "UD", "07-М": "AR", "08-М": "KSAA", "09-М": "KSSH", "10-М": "KOG", "11-М": "KZ", "13-М": "EL", "14-М": "SUR", "18-М": "TBK", "19-М": "AKE", "25-С": "DOS", "30-Д": "BUL", "31-М": "JK", "32-М": "AB", "33-Д": "PAV", "34-Д": "АКК", "35-Д": "UZB", "36-М": "KEL", "37-Д": "MOR", "38-Д": "SHUСH", "39-Д": "OLP", "40-Д": "KAR", "41-Д": "SHID", "46-М": "JET-ALM", "47-М": "JET-KOK", "48-М": "JET-MU5+250", "50-М": "JET-KARG", "51-М": "JET-MOL", "52-М": "JET-KAR", "53-М": "JET-TAS", "54-М": "KON", "55-М": "SAR", "57-Д": "MAT", "59-Д": "ULG", "60-Д": "KAI", "61-Д": "JAL", "62-М": "OLTM", "63-Д": "AST-OR", "64-Д": "JET-HORG", "65-Д": "AST-KRG", "66-Д": "ASHK72", "67-М": "EMBA", "68-М": "ZHUS", "69-М": "ZHAL47", "70-М": "ZHAL48", "71-М": "ZHAL70,05", "72-Д": "SHID", "73-М": "KAIN", "74-М": "TALD", "75-М": "SHILY", "76-М": "SHAT", "77-М": "KZHYR", "78-Д": "URK", "79-М": "ASH", "80-Д": "KOS", "81-М": "TALG", "82-М": "TUR", "83-Д": "Ul-26K", "84-М": "RYS", "85-Д": "123МК", "АБЗ": "ABZ", "Офис": "OF"};
+function contractsWorkflowRoles(data){
+ const first={sup:'snab',sub:'pto',rent:'mech',kpt:'mech',srv:'rp',prem:null,nontyp:null}[data.type];
+ if(!Object.hasOwn(contractsSubjectCodes,data.type))throw Object.assign(new Error('Для этого типа договора маршрут не настроен'),{status:400});
+ return [...new Set([first,...((Number(data.advance)>0||Number(data.defer)>0)?['fin']:[]),'dirb','acc'].filter(Boolean))];
+}
+async function contractsRoute(db,data){
+ const roles=contractsWorkflowRoles(data),users=(await db.query("SELECT login,role_contracts,concat_ws(' ',last_name,first_name,middle_name) AS name FROM public.users WHERE is_active=true AND role_contracts=ANY($1::text[]) ORDER BY login",[roles])).rows;
+ let rp=null;
+ if(roles.includes('rp'))rp=(await db.query('SELECT manager_login FROM contracts.project_managers WHERE object_code=$1',[data.obj])).rows[0]?.manager_login;
+ return roles.map(role=>{let matches=users.filter(u=>u.role_contracts===role&&(role!=='rp'||u.login===rp));return {role,name:contractsRoleNames[role],login:matches.length===1?matches[0].login:null,who:matches.length===1?matches[0].name:matches.length?'Несколько сотрудников — уточните назначение':'Не назначен'};});
+}
+
+app.post('/contracts/drafts/:no/number',async(req,res)=>{
+ let db,tx=false;
+ try{
+  db=await pool.connect();const a=await contractsActor(req,db);if(!a)return res.sendStatus(401);
+  await db.query('BEGIN');tx=true;const d=await contractsDraftQuery(db,req.params.no,true);
+  if(!d||!contractsDraftOwner(a,d)||d.request_status!=='in_progress'||!['work','ret'].includes(d.data.flowStatus||'work'))return res.status(403).json({success:false,message:'Нет доступа к нумерации'});
+  if(Number(req.body?.revision)!==d.revision)return res.status(409).json({success:false,message:'Редакция изменилась. Обновите страницу'});
+  if(d.data.num){await db.query('COMMIT');tx=false;return res.json({success:true,draft:contractsDraftRecord(d)});}
+  const data=contractsDraftClean(req.body?.data||{},d.data),code=data.numCode||contractsSubjectCodes[data.type],idx=contractsObjectCodes[data.obj];
+  if(!['SP','P','UT','AT','AO','A','AP','U','Z','KP','OH','M','D','S','ZHD'].includes(code)||!idx)return res.status(400).json({success:false,message:'Выберите шифр предмета; объект должен иметь утвержденный шифр'});
+  const day=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Almaty',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date()),year=Number(day.slice(0,4));
+  const n=(await db.query(`INSERT INTO contracts.number_counters(year,subject_code,last_no) VALUES($1,$2,1) ON CONFLICT(year,subject_code) DO UPDATE SET last_no=contracts.number_counters.last_no+1 RETURNING last_no`,[year,code])).rows[0].last_no;
+  data.num='SNS'+String(year).slice(2)+'-'+idx+'-'+code+'-'+n;data.numCode=code;
+  data.hist=[...(data.hist||[]),day+' · '+a.full_name+': зарезервирован номер '+data.num];
+  await db.query('UPDATE contracts.draft_documents SET data=$2::jsonb,revision=revision+1,updated_at=now() WHERE id=$1',[d.id,JSON.stringify(data)]);const updated=await contractsDraftQuery(db,d.request_no);await contractsDraftSnapshot(db,updated,a);
+  await db.query('COMMIT');tx=false;res.json({success:true,draft:contractsDraftRecord(updated)});
+ }catch(e){console.error('CONTRACTS NUMBER',e);res.status(e.status||500).json({success:false,message:e.status?e.message:'Не удалось присвоить номер договора'});}finally{if(db){if(tx)await db.query('ROLLBACK').catch(()=>{});db.release();}}
+});
+
 app.post('/contracts/drafts/:no/workflow',async(req,res)=>{
  let db,tx=false;
  try{
@@ -21798,16 +21834,19 @@ app.post('/contracts/drafts/:no/workflow',async(req,res)=>{
   const data={...d.data},state=data.flowStatus||'work',stamp=new Date().toISOString(),day=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Almaty',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
   if(action==='send'){
    if(!contractsDraftOwner(a,d)||!['work','ret'].includes(state))return res.status(403).json({success:false,message:'Нет права отправки'});
-   if(b.pilot!==true||d.request_no!=='ЗД-2026-001'||String(data.subj).trim().toUpperCase()!=='ТЕСТ')return res.status(400).json({success:false,message:'Пока доступен только тестовый маршрут ЗД-2026-001; постоянные правила не подключены'});
-   if(data.generatedRevision!==d.revision||!(data.files||[]).some(f=>f.gen))return res.status(400).json({success:false,message:'Сформируйте договор заново из сохраненных реквизитов, затем отправьте на согласование'});
-   const cleaned=contractsDraftClean(b.data||{},data);if(!require('util').isDeepStrictEqual(cleaned,data))return res.status(409).json({success:false,message:'Есть несохраненные изменения. Сформируйте договор заново'});
-   const users=(await db.query("SELECT login,role_contracts,concat_ws(' ',last_name,first_name,middle_name) AS name FROM public.users WHERE is_active=true AND login=ANY($1::text[])",[['k_marat','s_zhasulan']])).rows;
-   const route=[['k_marat','dirb','Директор по строительству'],['s_zhasulan','acc','Бухгалтерия']];
-   if(route.some(([login,role])=>!users.some(u=>u.login===login&&u.role_contracts===role)))return res.status(409).json({success:false,message:'Не назначен активный согласующий тестового маршрута'});
+   if(!data.num)return res.status(400).json({success:false,message:'Сначала присвойте номер и сформируйте договор'});
+   if(data.type==='nontyp'?data.uploadedRevision!==d.revision:(data.generatedRevision!==d.revision||!(data.files||[]).some(f=>f.gen)))return res.status(400).json({success:false,message:'Сформируйте (или загрузите для нетипового договора) актуальную редакцию документа'});
+   const cleaned=contractsDraftClean(b.data||{},data);
+   if(!require('util').isDeepStrictEqual({...cleaned,cpChk:null},{...data,cpChk:null}))return res.status(409).json({success:false,message:'Есть несохраненные изменения. Сформируйте договор заново'});
+   if(!cleaned.cpChk?.reg||!cleaned.cpChk?.tax||!cleaned.cpChk?.fake)return res.status(400).json({success:false,message:'Подтвердите все три проверки контрагента'});
+   data.cpChk=cleaned.cpChk;
+   const route=await contractsRoute(db,data),missing=route.filter(x=>!x.login);
+   if(missing.length)return res.status(409).json({success:false,message:'Не определены согласующие: '+missing.map(x=>x.name+' ('+x.who+')').join(', ')});
+   if(route.some(x=>x.login===a.login))return res.status(409).json({success:false,message:'Юрист не может согласовывать собственный договор на другом этапе'});
    if((await db.query('SELECT 1 FROM contracts.draft_approvals WHERE draft_id=$1 AND revision=$2',[d.id,d.revision])).rowCount)return res.status(409).json({success:false,message:'Для повторной отправки сформируйте новую редакцию'});
    data.flowSteps=[];
-   for(let i=0;i<route.length;i++){const [login,role,name]=route[i],u=users.find(x=>x.login===login);await db.query('INSERT INTO contracts.draft_approvals(draft_id,revision,step_no,role_code,approver_login,status,started_at) VALUES($1,$2,$3,$4,$5,$6,$7)',[d.id,d.revision,i+1,role,login,i===0?'pending':'waiting',i===0?stamp:null]);data.flowSteps.push({name,who:u.name,login,kind:'approve',st:i===0?'cur':'wait',since:i===0?day:'',lim:3,note:''});}
-   data.flowStatus='appr';data.pilot=true;
+   for(let i=0;i<route.length;i++){const {login,role,name,who}=route[i];await db.query('INSERT INTO contracts.draft_approvals(draft_id,revision,step_no,role_code,approver_login,status,started_at) VALUES($1,$2,$3,$4,$5,$6,$7)',[d.id,d.revision,i+1,role,login,i===0?'pending':'waiting',i===0?stamp:null]);data.flowSteps.push({name,who,login,kind:'approve',st:i===0?'cur':'wait',since:i===0?day:'',lim:3,note:''});}
+   data.flowStatus='appr';delete data.pilot;
   }else{
    if(state!=='appr')return res.status(409).json({success:false,message:'Договор не на согласовании'});
    const p=(await db.query("SELECT * FROM contracts.draft_approvals WHERE draft_id=$1 AND revision=$2 AND status='pending' FOR UPDATE",[d.id,d.revision])).rows[0];
@@ -21817,10 +21856,10 @@ app.post('/contracts/drafts/:no/workflow',async(req,res)=>{
    const step=data.flowSteps[p.step_no-1];step.st={approve:'done',return:'ret',reject:'rej'}[action];step.date=day;step.note=comment;
    if(action==='approve'){
     const next=(await db.query("SELECT * FROM contracts.draft_approvals WHERE draft_id=$1 AND revision=$2 AND status='waiting' ORDER BY step_no LIMIT 1",[d.id,d.revision])).rows[0];
-    if(next){await db.query("UPDATE contracts.draft_approvals SET status='pending',started_at=now() WHERE id=$1",[next.id]);data.flowSteps[next.step_no-1].st='cur';data.flowSteps[next.step_no-1].since=day;}else data.flowStatus='agreed';
+    if(next){await db.query("UPDATE contracts.draft_approvals SET status='pending',started_at=now() WHERE id=$1",[next.id]);data.flowSteps[next.step_no-1].st='cur';data.flowSteps[next.step_no-1].since=day;}else {data.flowStatus='agreed';data.stamp={code:crypto.randomBytes(6).toString('hex').toUpperCase(),date:day};}
    }else{data.flowStatus=action==='return'?'ret':'rejected';await db.query("UPDATE contracts.draft_approvals SET status='cancelled' WHERE draft_id=$1 AND revision=$2 AND status='waiting'",[d.id,d.revision]);}
   }
-  data.hist=[...(data.hist||[]),stamp+' · '+a.full_name+': '+({send:'отправил по тестовому маршруту',approve:'согласовал',return:'вернул на доработку',reject:'отклонил'})[action]+(comment?' — '+comment:'')];
+  data.hist=[...(data.hist||[]),stamp+' · '+a.full_name+': '+({send:'отправил на согласование',approve:'согласовал',return:'вернул на доработку',reject:'отклонил'})[action]+(comment?' — '+comment:'')];
   await db.query('UPDATE contracts.draft_documents SET data=$2::jsonb,updated_at=now() WHERE id=$1',[d.id,JSON.stringify(data)]);
   await db.query('COMMIT');tx=false;res.json({success:true,draft:contractsDraftRecord({...d,data})});
  }catch(e){console.error('CONTRACTS WORKFLOW',e);res.status(e.status||500).json({success:false,message:e.status?e.message:'Ошибка согласования. Проверьте Render Logs'});}finally{if(db){if(tx)await db.query('ROLLBACK').catch(()=>{});db.release();}}
