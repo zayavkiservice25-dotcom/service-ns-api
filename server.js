@@ -21621,7 +21621,7 @@ app.get('/contracts/requests',async(req,res)=>{
     const role=a.role_contracts;
     if(!contractsReadAll.includes(role)&&!contractsSubmitRoles.includes(role)&&!['acc','dirb','dir','fin'].includes(role)) return res.status(403).json({success:false,message:'Нет доступа к заявкам'});
     const r=await pool.query(`SELECT * FROM contracts.requests WHERE status IN ('submitted','in_progress','returned','rejected') AND ($1::boolean OR initiator_login=$2) ORDER BY id DESC`,[contractsReadAll.includes(role),a.login]);
-    const drafts=(await pool.query(`SELECT d.*,r.request_no,r.lawyer_login FROM contracts.draft_documents d JOIN contracts.requests r ON r.id=d.request_id WHERE r.status='in_progress' AND (r.lawyer_login=$1 OR r.initiator_login=$1 OR EXISTS (SELECT 1 FROM contracts.draft_approvals ap WHERE ap.draft_id=d.id AND ap.revision=d.revision AND ap.approver_login=$1 AND ap.status IN ('pending','approved','returned','rejected')))`,[a.login])).rows.map(contractsDraftRecord);
+    const drafts=(await pool.query(`SELECT d.*,r.request_no,r.lawyer_login,(SELECT jsonb_agg(jsonb_build_object('step_no',ap.step_no,'decided_at',ap.decided_at,'started_at',ap.started_at)) FROM contracts.draft_approvals ap WHERE ap.draft_id=d.id AND ap.revision=d.revision) AS approval_times FROM contracts.draft_documents d JOIN contracts.requests r ON r.id=d.request_id WHERE r.status='in_progress' AND (r.lawyer_login=$1 OR r.initiator_login=$1 OR EXISTS (SELECT 1 FROM contracts.draft_approvals ap WHERE ap.draft_id=d.id AND ap.revision=d.revision AND ap.approver_login=$1 AND ap.status IN ('pending','approved','returned','rejected')))`,[a.login])).rows.map(contractsDraftRecord);
     if(contractsDraftRoles.includes(role)){for(const d of drafts){if(['work','ret'].includes(d.st)&&Object.hasOwn(contractsSubjectCodes,d.type))d.routePreview=await contractsRoute(pool,d);}}
     const rows=r.rows.map(contractsRecord);for(const row of rows){const d=drafts.find(x=>x.reqId===row.id);if(d)row.conId=d.id;}
     res.set('Cache-Control','no-store').json({success:true,rows,drafts,user:{name:a.full_name,role,login:a.login}});
@@ -21716,7 +21716,7 @@ app.get('/contracts/request-files/:id',async(req,res)=>{
 // Contract drafts: one draft per accepted request, editable by its assigned lawyer.
 const contractsDraftRoles=['law','admin'];
 function contractsDraftRecord(r){
-  return {...r.data,id:'ЧД-'+r.request_no.slice(3),reqId:r.request_no,st:r.data.flowStatus||'work',revision:r.revision,lawyer:r.lawyer_name,lawyerLogin:r.lawyer_login,steps:r.data.flowSteps||[],demo:false};
+  return {...r.data,id:'ЧД-'+r.request_no.slice(3),reqId:r.request_no,st:r.data.flowStatus||'work',revision:r.revision,lawyer:r.lawyer_name,lawyerLogin:r.lawyer_login,steps:(r.data.flowSteps||[]).map((step,i)=>{const t=(r.approval_times||[]).find(x=>Number(x.step_no)===i+1);return t?{...step,decidedAt:t.decided_at||step.decidedAt,startedAt:t.started_at||step.startedAt}:step;}),demo:false};
 }
 function contractsDraftOwner(a,r){return contractsDraftRoles.includes(a.role_contracts)&&a.login===r.lawyer_login;}
 function contractsDraftText(v,n=10000){return String(v??'').slice(0,n);}
@@ -21853,7 +21853,7 @@ app.post('/contracts/drafts/:no/workflow',async(req,res)=>{
    if(!p||p.approver_login!==a.login||p.role_code!==a.role_contracts)return res.status(403).json({success:false,message:'Сейчас решение ожидается от другого сотрудника'});
    const st={approve:'approved',return:'returned',reject:'rejected'}[action];
    await db.query('UPDATE contracts.draft_approvals SET status=$2,comment=$3,decided_at=now() WHERE id=$1',[p.id,st,comment]);
-   const step=data.flowSteps[p.step_no-1];step.st={approve:'done',return:'ret',reject:'rej'}[action];step.date=day;step.note=comment;
+   const step=data.flowSteps[p.step_no-1];step.st={approve:'done',return:'ret',reject:'rej'}[action];step.date=day;step.decidedAt=(await db.query('SELECT decided_at FROM contracts.draft_approvals WHERE id=$1',[p.id])).rows[0].decided_at;step.note=comment;
    if(action==='approve'){
     const next=(await db.query("SELECT * FROM contracts.draft_approvals WHERE draft_id=$1 AND revision=$2 AND status='waiting' ORDER BY step_no LIMIT 1",[d.id,d.revision])).rows[0];
     if(next){await db.query("UPDATE contracts.draft_approvals SET status='pending',started_at=now() WHERE id=$1",[next.id]);data.flowSteps[next.step_no-1].st='cur';data.flowSteps[next.step_no-1].since=day;}else {data.flowStatus='agreed';data.stamp={code:crypto.randomBytes(6).toString('hex').toUpperCase(),date:day};}
