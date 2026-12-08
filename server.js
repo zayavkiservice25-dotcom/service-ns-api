@@ -21644,7 +21644,7 @@ app.post('/contracts/requests',async(req,res)=>{
     const f=b.record||{}, files=Array.isArray(b.files)?b.files:[];
     const str=(k)=>String(f[k]??'').trim();
     const fail=(message)=>res.status(400).json({success:false,message});
-    if(!['sub','sup','rent','kpt','prem','srv','nontyp'].includes(str('type'))||!str('obj')||!str('subj')||!str('party')||!Number.isFinite(Number(f.sum))||Number(f.sum)<=0||Number(f.sum)>=1e16||!/^\d{4}-\d{2}-\d{2}$/.test(str('term'))||!Number.isFinite(Date.parse(str('term')))||!['lzk','obj','task','opex','subc','emerg'].includes(str('basis'))||!['kp1','kp3','frame','single'].includes(str('cp'))||!['too','ip'].includes(str('form'))) return fail('Проверьте обязательные поля заявки');
+    if(!['sub','sup','rent','transport','rentbare','kpt','nontyp'].includes(str('type'))||!str('obj')||!str('subj')||!str('party')||!Number.isFinite(Number(f.sum))||Number(f.sum)<=0||Number(f.sum)>=1e16||!/^\d{4}-\d{2}-\d{2}$/.test(str('term'))||!Number.isFinite(Date.parse(str('term')))||!['lzk','obj','task','opex','subc','emerg'].includes(str('basis'))||!['kp1','kp3','frame','single'].includes(str('cp'))||!['too','ip'].includes(str('form'))) return fail('Проверьте обязательные поля заявки');
     if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(str('email'))||str('phone').replace(/\D/g,'').length<10) return fail('Проверьте контакты контрагента');
     if(files.length>40) return fail('Не более 40 файлов');
     let total=0; const clean=[];
@@ -21659,7 +21659,7 @@ app.post('/contracts/requests',async(req,res)=>{
     if(str('basis')==='subc'&&(!str('ref')||!str('refNote')))return fail('Укажите договор и пояснение');
     if(str('basis')==='lzk'&&!str('grp'))return fail('Выберите группу ТМЦ');
     if(str('cp')==='kp1'&&(Number(f.sum)>2000000||count('cp')<1)||str('cp')==='kp3'&&count('cp')<3||['frame','single'].includes(str('cp'))&&!str('cpNote'))return fail('Проверьте документы выбора контрагента');
-    const required=['reg','head','rek']; const spec={sub:str('form')==='too'?'gsl':null,sup:'cert',rent:'tp',kpt:'tpo',prem:'own'}[str('type')]; if(spec)required.push(spec);
+    const required=['reg','head','rek']; const spec={sub:str('form')==='too'?'gsl':null,sup:'cert',rent:'tp',transport:'tp',rentbare:'tp',kpt:'tpo',prem:'own'}[str('type')]; if(spec)required.push(spec);
     if(required.some(k=>!count('cd:'+k)))return fail('Не приложены обязательные документы контрагента');
     const day=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Almaty',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date()); const date=Object.fromEntries(day.map(p=>[p.type,p.value])); const today=date.year+'-'+date.month+'-'+date.day;
     const rec={}; for(const k of ['type','sub','obj','urg','party','bin','phone','email','subj','vat','term','conds','basis','grp','ref','refNote','form','cp','cpNote'])rec[k]=str(k).slice(0,10000);
@@ -21803,10 +21803,10 @@ app.post('/contracts/drafts/:no/save',async(req,res)=>{
 
 
 const contractsRoleNames={snab:'Руководитель снабжения',pto:'Руководитель ПТО',mech:'Главный механик',rp:'Руководитель проекта',fin:'Финансы',dirb:'Директор по строительству',acc:'Бухгалтерия'};
-const contractsSubjectCodes={sub:'SP',sup:'P',rent:'UT',kpt:'KP',prem:'AP',srv:'U',nontyp:''};
+const contractsSubjectCodes={sub:'SP',sup:'P',rent:'UT',transport:'UT',rentbare:'AT',kpt:'KP',prem:'AP',srv:'U',nontyp:''};
 const contractsObjectCodes={"01-М": "ZG", "02-М": "AGZ", "03-М": "KOK", "04-М": "ALM", "05-М": "ES", "06-Д": "UD", "07-М": "AR", "08-М": "KSAA", "09-М": "KSSH", "10-М": "KOG", "11-М": "KZ", "13-М": "EL", "14-М": "SUR", "18-М": "TBK", "19-М": "AKE", "25-С": "DOS", "30-Д": "BUL", "31-М": "JK", "32-М": "AB", "33-Д": "PAV", "34-Д": "АКК", "35-Д": "UZB", "36-М": "KEL", "37-Д": "MOR", "38-Д": "SHUСH", "39-Д": "OLP", "40-Д": "KAR", "41-Д": "SHID", "46-М": "JET-ALM", "47-М": "JET-KOK", "48-М": "JET-MU5+250", "50-М": "JET-KARG", "51-М": "JET-MOL", "52-М": "JET-KAR", "53-М": "JET-TAS", "54-М": "KON", "55-М": "SAR", "57-Д": "MAT", "59-Д": "ULG", "60-Д": "KAI", "61-Д": "JAL", "62-М": "OLTM", "63-Д": "AST-OR", "64-Д": "JET-HORG", "65-Д": "AST-KRG", "66-Д": "ASHK72", "67-М": "EMBA", "68-М": "ZHUS", "69-М": "ZHAL47", "70-М": "ZHAL48", "71-М": "ZHAL70,05", "72-Д": "SHID", "73-М": "KAIN", "74-М": "TALD", "75-М": "SHILY", "76-М": "SHAT", "77-М": "KZHYR", "78-Д": "URK", "79-М": "ASH", "80-Д": "KOS", "81-М": "TALG", "82-М": "TUR", "83-Д": "Ul-26K", "84-М": "RYS", "85-Д": "123МК", "АБЗ": "ABZ", "Офис": "OF", "72-М": "SHID"};
 function contractsWorkflowRoles(data){
- const first={sup:'snab',sub:'pto',rent:'mech',kpt:'mech',srv:'rp',prem:null,nontyp:null}[data.type];
+ const first={sup:'snab',sub:'pto',rent:'mech',transport:'mech',rentbare:'mech',kpt:'mech',srv:'rp',prem:null,nontyp:null}[data.type];
  if(!Object.hasOwn(contractsSubjectCodes,data.type))throw Object.assign(new Error('Для этого типа договора маршрут не настроен'),{status:400});
  return [...new Set([first,...((Number(data.advance)>0||Number(data.defer)>0)?['fin']:[]),'dirb','acc'].filter(Boolean))];
 }
