@@ -21916,4 +21916,22 @@ app.post('/contracts/drafts/:no/signing',async(req,res)=>{
  }catch(e){console.error('CONTRACTS SIGNING',e);res.status(500).json({success:false,message:'Ошибка подписания. Проверьте Render Logs'});}finally{if(db){if(tx)await db.query('ROLLBACK').catch(()=>{});db.release();}}
 });
 
+// HR: проверка готовности PostgreSQL. Только действующая сессия HR.
+app.get('/hr/timesheet-storage-status', async (req, res) => {
+  try {
+    const user = await getAuthenticatedFtUser(req);
+    if (!user) return res.status(401).json({success:false,message:'Войдите заново'});
+    if (String(user.login).trim().toLowerCase() !== 'h_r')
+      return res.status(403).json({success:false,message:'Нет доступа'});
+    const result = await pool.query(`SELECT 'templates' AS name, count(*)::int AS rows FROM hr.templates
+      UNION ALL SELECT 'timesheets', count(*)::int FROM hr.timesheets
+      UNION ALL SELECT 'timesheet_days', count(*)::int FROM hr.timesheet_days
+      UNION ALL SELECT 'approval_history', count(*)::int FROM hr.approval_history`);
+    return res.json({success:true, storage:'google_sheets', sql_ready:true, tables:result.rows});
+  } catch (e) {
+    console.error('HR STORAGE STATUS', e.message);
+    return res.status(500).json({success:false,message:'Не удалось проверить таблицы HR'});
+  }
+});
+
 app.listen(PORT, () => console.log("Server started on port " + PORT));
