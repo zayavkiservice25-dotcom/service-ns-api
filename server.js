@@ -1255,10 +1255,6 @@ await pool.query(`ALTER TABLE public.request_head ADD COLUMN IF NOT EXISTS acc_z
 await pool.query(`ALTER TABLE public.request_head ADD COLUMN IF NOT EXISTS acc_zhas_time timestamptz;`);
 await pool.query(`ALTER TABLE public.request_head ADD COLUMN IF NOT EXISTS acc_zhas_comment text;`);
 
-await pool.query(`ALTER TABLE public.request_head ADD COLUMN IF NOT EXISTS acc_shevchenko_name text;`);
-await pool.query(`ALTER TABLE public.request_head ADD COLUMN IF NOT EXISTS acc_shevchenko_status text;`);
-await pool.query(`ALTER TABLE public.request_head ADD COLUMN IF NOT EXISTS acc_shevchenko_time timestamptz;`);
-await pool.query(`ALTER TABLE public.request_head ADD COLUMN IF NOT EXISTS acc_shevchenko_comment text;`);
 
 await pool.query(`ALTER TABLE public.request_head ADD COLUMN IF NOT EXISTS acc_ermek_name text;`);
 await pool.query(`ALTER TABLE public.request_head ADD COLUMN IF NOT EXISTS acc_ermek_status text;`);
@@ -3579,10 +3575,6 @@ END,
 acc_zaitova_time = NULL,
 acc_zaitova_comment = NULL,
 
-acc_shevchenko_name = 'Шевченко Владимир',
-          acc_shevchenko_status = 'Ожидает',
-          acc_shevchenko_time = NULL,
-          acc_shevchenko_comment = NULL,
 
           acc_marat_name = 'Койлибаев Марат',
           acc_marat_status = 'Ожидает',
@@ -4330,7 +4322,6 @@ app.get("/request-list", async (req, res) => {
       `;
 
     } else if (
-      login === "v_shevchenko" ||
       login === "k_marat" ||
       login === "k_ermek"
     ) {
@@ -4404,10 +4395,6 @@ app.get("/request-list", async (req, res) => {
         acc_zhas_time,
         acc_zhas_comment,
 
-        acc_shevchenko_name,
-        acc_shevchenko_status,
-        acc_shevchenko_time,
-        acc_shevchenko_comment,
 
         acc_marat_name,
         acc_marat_status,
@@ -4528,8 +4515,6 @@ app.get("/request-list", async (req, res) => {
           AS acc_zaitova_status,
         COALESCE(h.acc_zhas_status, 'Ожидает')
           AS acc_zhas_status,
-        COALESCE(h.acc_shevchenko_status, 'Ожидает')
-          AS acc_shevchenko_status,
         COALESCE(h.acc_marat_status, 'Ожидает')
           AS acc_marat_status,
         COALESCE(h.acc_ermek_status, 'Ожидает')
@@ -4540,7 +4525,6 @@ app.get("/request-list", async (req, res) => {
         h.acc_zhasulan_time,
         h.acc_zaitova_time,
         h.acc_zhas_time,
-        h.acc_shevchenko_time,
         h.acc_marat_time,
         h.acc_ermek_time,
         h.approve_ermek_time,
@@ -4551,8 +4535,6 @@ app.get("/request-list", async (req, res) => {
           AS acc_zaitova_comment,
         COALESCE(h.acc_zhas_comment, '')
           AS acc_zhas_comment,
-        COALESCE(h.acc_shevchenko_comment, '')
-          AS acc_shevchenko_comment,
         COALESCE(h.acc_marat_comment, '')
           AS acc_marat_comment,
         COALESCE(h.acc_ermek_comment, '')
@@ -7809,9 +7791,6 @@ app.get("/request-card", async (req, res) => {
         acc_zhas_time,
         acc_zhas_comment,
 
-        acc_shevchenko_status,
-        acc_shevchenko_time,
-        acc_shevchenko_comment,
 
         acc_marat_status,
         acc_marat_time,
@@ -7967,13 +7946,6 @@ z_karlygash: {
         commentCol: "acc_zaitova_comment"
       },
 
-      v_shevchenko: {
-        title: "Шевченко Владимир",
-        nameCol: "acc_shevchenko_name",
-        statusCol: "acc_shevchenko_status",
-        timeCol: "acc_shevchenko_time",
-        commentCol: "acc_shevchenko_comment"
-      },
 
       k_marat: {
         title: "Койлибаев Марат",
@@ -8047,7 +8019,6 @@ z_karlygash: {
         acc_zhas_status,
         acc_zaitova_status,
 
-        acc_shevchenko_status,
         acc_marat_status,
         acc_ermek_status,
         approve_ermek_status
@@ -8214,11 +8185,10 @@ z_karlygash: {
      * Этапность:
      * 1) Карлыгаш — если Статья ДДС требует её согласования.
      * 2) Затем либо Жасулан (обычные ЮрЛицо), либо Алия (Сервис НС).
-     * 3) Шевченко.
-     * 4) Марат.
+     * 3) Марат.
      *
      * Ермек — исключение:
-     * action="agree", "reject_agree" и "approve" не ждут Шевченко/Марата.
+     * action="agree", "reject_agree" и "approve" не ждут Марата.
      */
 
     const karlygashDone =
@@ -8229,8 +8199,6 @@ z_karlygash: {
       ? String(head.acc_zaitova_status || "").trim() === "Согласовано"
       : String(head.acc_zhasulan_status || "").trim() === "Согласовано";
 
-    const shevchenkoDone =
-      String(head.acc_shevchenko_status || "").trim() === "Согласовано";
 
     const maratDone =
       String(head.acc_marat_status || "").trim() === "Согласовано";
@@ -8252,30 +8220,16 @@ z_karlygash: {
       throw new Error("Сначала должна согласовать Жаркымбаева Карлыгаш");
     }
 
-    // Шевченко ждёт Карлыгаш + Жасулана/Алию.
-    if (
-      (action === "agree" || action === "reject_agree") &&
-      login === "v_shevchenko" &&
-      (!karlygashDone || !secondStageDone)
-    ) {
-      throw new Error(
-        isServiceNs
-          ? "Сначала должна согласовать Заитова Алия"
-          : "Сначала должен согласовать Сулейменов Жасулан"
-      );
-    }
-
-    // Марат ждёт Шевченко.
-    if (
-      (action === "agree" || action === "reject_agree") &&
-      login === "k_marat" &&
-      !shevchenkoDone
-    ) {
-      throw new Error("Сначала должен согласовать Шевченко Владимир");
+    // Марат ждёт Карлыгаш (если требуется) и Жасулана/Алию.
+    if ((action === "agree" || action === "reject_agree") && login === "k_marat") {
+      if (!karlygashDone) throw new Error("Сначала должна согласовать Жаркымбаева Карлыгаш");
+      if (!secondStageDone) throw new Error(isServiceNs
+        ? "Сначала должна согласовать Заитова Алия"
+        : "Сначала должен согласовать Сулейменов Жасулан");
     }
 
     // Ермек может согласовать сразу.
-    // Для action="agree" / "reject_agree" он не ждёт ни Шевченко, ни Марата.
+    // Для action="agree" / "reject_agree" он не ждёт Марата.
     // Финальное утверждение action="approve" также доступно сразу.
 
     const isReject =
@@ -8339,7 +8293,7 @@ z_karlygash: {
         (isServiceNs && login === "a_zaitova")
       )
     ) {
-      const nextUsers = ["v_shevchenko"];
+      const nextUsers = ["k_marat"];
 
       for (const nextLogin of nextUsers) {
         await client.query(`
@@ -8420,19 +8374,6 @@ z_karlygash: {
       }
     }
 
-    // После Шевченко уведомляем Марата.
-    if (login === "v_shevchenko" && action === "agree") {
-      await client.query(`
-        INSERT INTO public.notifications
-          (user_login, type, title, message, entity_id, entity_page, is_read, created_at)
-        VALUES
-          ('k_marat', 'request', $1, $2, $3, 'request_card', false, NOW())
-      `, [
-        `Заявка №${head.request_no} ожидает согласования Марата`,
-        `Шевченко Владимир согласовал заявку. Сумма: ${Number(head.total_amount || 0).toLocaleString("ru-RU")} ₸`,
-        requestId
-      ]);
-    }
 
     // После Марата уведомляем Ермека о его этапе согласования.
     if (login === "k_marat" && action === "agree") {
