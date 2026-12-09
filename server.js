@@ -3435,6 +3435,24 @@ async function ftZlzkRules() {
   return ftZlzkRulesCache;
 }
 
+const FT_MANUAL_LZK_MESSAGE = "По выбранному объекту и статье ДДС необходимо создавать счет через ЛЗК. Создайте счет в разделе «Панель снабженца».";
+function ftManualRequiresLzk_(rules, object, article) {
+  return rules.objects.has(normalizeRequestDds(object)) && rules.articles.has(normalizeRequestDds(article));
+}
+app.post('/ft-manual-check', async (req, res) => {
+  try {
+    const rows = req.body?.rows;
+    if (!Array.isArray(rows) || !rows.length || rows.length > 500 || rows.some(r => !r || typeof r.object !== 'string' || typeof r.dds_article !== 'string'))
+      return res.status(400).json({success:false,error:'Некорректные данные счета'});
+    const rules = await ftZlzkRules();
+    const index = rows.findIndex(r => ftManualRequiresLzk_(rules,r.object,r.dds_article));
+    if (index !== -1) return res.status(409).json({success:false,error:'Счет № '+(index+1)+': '+FT_MANUAL_LZK_MESSAGE});
+    return res.json({success:true});
+  } catch (e) {
+    return res.status(503).json({success:false,error:'Не удалось проверить справочники ЛЗК. Повторите отправку.'});
+  }
+});
+
 async function checkFtZlzkRows(db, ids, opts={}) {
   // В ЗФТ больше нет обязательного распределения по ЗЛЗК.
   return;
@@ -6241,6 +6259,16 @@ app.post("/save-ft", async (req, res) => {
 
     if (Number.isNaN(sumNum)) {
       return res.status(400).json({ success:false, error:"sum_ft must be number" });
+    }
+
+    // Ручной ввод: если оба признака «Да», счет создается только через ЛЗК.
+    if (origin === 'MANUAL') {
+      let rules;
+      try { rules = await ftZlzkRules(); }
+      catch (e) { return res.status(503).json({success:false,error:'Не удалось проверить справочники ЛЗК. Повторите отправку.'}); }
+      if (ftManualRequiresLzk_(rules, object, dds_article)) {
+        return res.status(409).json({success:false,error:FT_MANUAL_LZK_MESSAGE});
+      }
     }
 
     // Сумма проверяется ниже, после загрузки СОГЛАСОВАННОГО количества
