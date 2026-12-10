@@ -21987,10 +21987,9 @@ else hrSqlFail('Неизвестная операция');await db.query('COMMIT
 
 // HR KEDO: immutable approved snapshot, durable queue, no automatic duplicate POST.
 const hrKedoEnabled=()=>process.env.KEDO_TIMESHEET_ENABLED==='true';
-const hrKedoOrgAllowed=t=>String(t.legal_entity||'').trim()===String(process.env.KEDO_TIMESHEET_ORG||'').trim()&&!!String(process.env.KEDO_TIMESHEET_ORG||'').trim();
 let hrKedoBusy=false;
 async function hrKedoQueue(db,t,m,d){
- if(!hrKedoEnabled()||!hrKedoOrgAllowed(t))return;
+ if(!hrKedoEnabled())return;
  const x=await hrSqlDoc(db,t,m,{...d,status:'Утверждено'},'');
  if(!x.signers.length||x.signers.some(s=>!s.approved))throw Error('HR_KEDO_INCOMPLETE_APPROVAL');
  const report=await hrSqlReport(db,t,m,d);
@@ -22021,7 +22020,6 @@ async function hrKedoTick(){if(!hrKedoEnabled()||hrKedoBusy)return;hrKedoBusy=tr
  await pool.query("UPDATE hr.kedo_timesheet_jobs SET state='UNKNOWN',error='Проверьте наличие документа в КЭДО',updated_at=now() WHERE state='SENDING' AND updated_at<now()-interval '10 minutes'");
  const j=(await pool.query(`UPDATE hr.kedo_timesheet_jobs SET state='SENDING',updated_at=now() WHERE id=(SELECT id FROM hr.kedo_timesheet_jobs WHERE state='QUEUED' ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING *`)).rows[0];
  if(j){let attempted=false;try{
- if(!hrKedoOrgAllowed({legal_entity:j.snapshot.report.org}))throw Error('HR_KEDO_ORG_MISMATCH');
  const pdf=await hrKedoPdf(j.snapshot);if(pdf.length>32*1024*1024)throw Error('HR_KEDO_PDF_TOO_LARGE');
  const form=new FormData();form.append('file',new Blob([pdf],{type:'application/pdf'}),j.snapshot.number+'.pdf');form.append('json_body',JSON.stringify({document_type_id:cfg.type,employee_id:cfg.head,head_employee_id:cfg.head,workflow_id:cfg.workflow,number:j.snapshot.number,document_date:j.snapshot.date}));
  attempted=true;const response=await fetch(cfg.url,{method:'POST',headers:{Authorization:'User-Token '+KEDO_TOKEN_},body:form,redirect:'error',signal:AbortSignal.timeout(90000)});if(!response.ok){const e=Error('KEDO_HTTP_'+response.status);e.definite=[400,401,403,404].includes(response.status);throw e;}const data=await response.json();if(!KEDO_DRIVE_UUID_RE_.test(data.document_id||''))throw Error('KEDO_DOCUMENT_ID_MISSING');
