@@ -21924,7 +21924,7 @@ function hrSqlEditable(m,today){let out={};if(m==='2026-12'&&today.startsWith(m)
 async function hrSqlTemplates(db){return (await db.query(`SELECT t.*,coalesce((SELECT jsonb_agg(jsonb_build_object('id',e.id,'fio',e.fio,'org',e.legal_entity,'grp',e.group_name,'td',e.td_type) ORDER BY te.sort_order NULLS LAST,e.fio,e.id) FROM hr.template_employees te JOIN hr.employees e ON e.id=te.employee_id WHERE te.template_id=t.id),'[]'::jsonb) people FROM hr.templates t WHERE active IS TRUE ORDER BY name,id`)).rows.map(t=>({...t,id:Number(t.id),employee_count:t.people.length,approvers:t.signers||[]}));}
 async function hrSqlDocs(db){return (await db.query(`SELECT *,to_char(month,'YYYY-MM') AS month_key FROM hr.timesheets`)).rows;}
 async function hrSqlHistory(db,d){if(!d)return [];return (await db.query(`SELECT fio,login,action,comment,to_char(created_at AT TIME ZONE 'Asia/Almaty','DD.MM.YYYY HH24:MI') at FROM hr.approval_history WHERE timesheet_id=$1 AND revision=$2 ORDER BY id`,[d.id,d.revision])).rows;}
-async function hrSqlDoc(db,t,m,d,l){let status=d?.status||'Черновик',history=await hrSqlHistory(db,d),signed=new Set(history.filter(x=>['Согласовано','Утверждено','Ответственный отправил','Автосогласование ответственного'].includes(x.action)).map(x=>x.login));let signers=(d?.signers||[]).map(s=>({...s,approved:signed.has(s.login)}));let step=status==='Черновик'?0:status==='Возвращено'?-1:status==='Утверждено'?4:signers.some(s=>s.step===1&&!s.approved)?1:signers.some(s=>s.step===2&&!s.approved)?2:3;let can_act=status==='На согласовании'&&signers.some(s=>s.login===l&&s.step===step&&!s.approved);let kedo=null;if(d?.id&&status==='Утверждено'){kedo=(await db.query('SELECT state,document_id,error FROM hr.kedo_timesheet_jobs WHERE timesheet_id=$1 AND revision=$2',[d.id,d.revision])).rows[0]||null;}return {kedo,id:t.id,month:m,name:t.name,object:t.object,org:t.legal_entity,group:t.group_name,type:t.td_type,responsible:t.responsible_login,status,step,signers,history,can_act,can_return:can_act,reason:d?.return_reason||'',revision:d?.revision||1,approval_label:step===4?'Утверждено':step===3?'Ожидает утверждения':status};}
+async function hrSqlDoc(db,t,m,d,l){let status=d?.status||'Черновик',history=await hrSqlHistory(db,d),signed=new Set(history.filter(x=>['Согласовано','Утверждено','Ответственный отправил','Автосогласование ответственного'].includes(x.action)).map(x=>x.login));let signers=(d?.signers||[]).map(s=>({...s,approved:signed.has(s.login)}));let step=status==='Черновик'?0:status==='Возвращено'?-1:status==='Утверждено'?4:signers.some(s=>s.step===1&&!s.approved)?1:signers.some(s=>s.step===2&&!s.approved)?2:3;let can_act=status==='На согласовании'&&signers.some(s=>s.login===l&&s.step===step&&!s.approved);let kedo=null;if(d?.id&&status==='Утверждено'){kedo=(await db.query('SELECT state,document_id,error,file_url FROM hr.kedo_timesheet_jobs WHERE timesheet_id=$1 AND revision=$2',[d.id,d.revision])).rows[0]||null;}return {kedo,id:t.id,month:m,name:t.name,object:t.object,org:t.legal_entity,group:t.group_name,type:t.td_type,responsible:t.responsible_login,status,step,signers,history,can_act,can_return:can_act,reason:d?.return_reason||'',revision:d?.revision||1,approval_label:step===4?'Утверждено':step===3?'Ожидает утверждения':status};}
 const hrSqlOwner=(t,l)=>l==='h_r'||hrSqlNorm(t.responsible_login)===l;
 const hrSqlVisible=(t,x,l)=>hrSqlOwner(t,l)||(l==='k_ermek'&&(x.step===3||x.step===4))||(x.status!=='Возвращено'&&x.step>=2&&x.signers.some(s=>s.step===2&&s.login===l));
 async function hrSqlPending(db){return (await db.query(`SELECT id,template_id,template_name,object,coalesce(requester_login,requested_by) requester_login,to_char(date_from,'YYYY-MM-DD') date_from,to_char(date_to,'YYYY-MM-DD') date_to,reason,status FROM hr.access_requests WHERE status='Новый' ORDER BY id`)).rows;}
@@ -22014,6 +22014,60 @@ async function hrKedoPdf(s){
  doc.end();return finished;
 }
 function hrKedoConfig(){const root=new URL(KEDO_ROOT_);if(root.protocol!=='https:'||root.username||root.password||root.pathname!=='/'||root.search||root.hash||!KEDO_TOKEN_)throw Error('HR_KEDO_CONFIG');const type=process.env.KEDO_TIMESHEET_TYPE_ID,head=process.env.KEDO_HEAD_EMPLOYEE_ID,workflow=process.env.KEDO_TIMESHEET_WORKFLOW_ID;if(![type,head,workflow].every(x=>KEDO_DRIVE_UUID_RE_.test(x||'')))throw Error('HR_KEDO_IDS');return {url:root.origin+'/api/v1/hr/documents/management/documents',type,head,workflow};}
+async function hrKedoGasUpload(documentId,bytes){
+  if(!KEDO_DRIVE_UUID_RE_.test(documentId))throw new Error('KEDO_INVALID_DOCUMENT_ID');
+  const url=new URL(String(process.env.KEDO_TIMESHEET_GAS_URL||''));
+  if(url.origin!=='https://script.google.com'||!/^\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(url.pathname)||url.search||url.hash||url.username||url.password)throw new Error('KEDO_TIMESHEET_GAS_URL_INVALID');
+  const timestamp=String(Date.now());
+  const base64=bytes.toString('base64');
+  const digest=crypto.createHash('sha256').update(base64,'utf8').digest('hex');
+  const signature=crypto.createHmac('sha256',process.env.KEDO_TIMESHEET_GAS_SECRET).update([timestamp,documentId,String(process.env.KEDO_TIMESHEET_FOLDER_ID||'').trim(),digest].join('\n')).digest('hex');
+  const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({timestamp,documentId,folderId:String(process.env.KEDO_TIMESHEET_FOLDER_ID||'').trim(),base64,signature}),redirect:'manual',signal:AbortSignal.timeout(90000)});
+  let response=r;
+  if([301,302,303].includes(r.status)){
+    const next=new URL(r.headers.get('location')||'');
+    if(next.origin!=='https://script.googleusercontent.com'||next.username||next.password)throw new Error('KEDO_GAS_REDIRECT_INVALID');
+    response=await fetch(next,{redirect:'error',signal:AbortSignal.timeout(30000)});
+  }
+  if(!response.ok)throw new Error('KEDO_GAS_HTTP_'+response.status);
+  const j=await response.json();
+  if(!j.ok||! /^[A-Za-z0-9_-]{10,200}$/.test(String(j.fileId||'')))throw new Error('KEDO_GAS_'+String(j.error||'INVALID_RESPONSE').replace(/[^A-Z0-9_]/g,'').slice(0,80));
+  return j.fileId;
+}
+async function hrKedoGetPdf(documentId){
+  const origin=new URL(KEDO_ROOT_).origin;
+  const files=await kedoDriveRequestJson_('/documents/'+encodeURIComponent(documentId)+'/ext/files');
+  const file=files.elements.find(f=>f.key===documentId+'/print_form.pdf' && f.type==='application/pdf') || files.elements.find(f=>f.key===documentId+'/pdf.pdf' && f.type==='application/pdf');
+  if(!file)throw new Error('HR_KEDO_PDF_NOT_FOUND');
+  let url;
+  try{url=new URL(String(file.link||''));}catch(_){throw new Error('ORDER_PDF_LINK_MISSING')}
+  const expected='/api/v1/hr/documents/management/documents/'+documentId+'/files';
+  if(url.origin!==origin||url.protocol!=='https:'||url.pathname!==expected||
+     url.username||url.password||url.hash||url.searchParams.size!==1||
+     url.searchParams.getAll('file_key').length!==1||
+     url.searchParams.get('file_key')!==file.key)
+    throw new Error('ORDER_PDF_LINK_UNEXPECTED');
+  const r=await fetch(url,{headers:{Authorization:'User-Token '+KEDO_TOKEN_,Accept:'application/pdf'},
+    redirect:'error',signal:AbortSignal.timeout(35000)});
+  if(!r.ok)throw new Error('KEDO_PRINT_PDF_HTTP_'+r.status);
+  if(Number(r.headers.get('content-length')||0)>8*1024*1024)
+    throw new Error('ORDER_PDF_TOO_LARGE');
+  const bytes=Buffer.from(await r.arrayBuffer());
+  if(bytes.length>8*1024*1024 || bytes.subarray(0,5).toString('latin1')!=='%PDF-')
+    throw new Error('ORDER_PDF_INVALID');
+  return bytes;
+}
+async function hrKedoArchive(){
+ if(!process.env.KEDO_TIMESHEET_GAS_URL||!process.env.KEDO_TIMESHEET_FOLDER_ID||String(process.env.KEDO_TIMESHEET_GAS_SECRET||'').length<32)return;
+ const rows=(await pool.query("SELECT id,document_id FROM hr.kedo_timesheet_jobs WHERE state='COMPLETED' AND document_id IS NOT NULL AND file_id IS NULL ORDER BY checked_at NULLS FIRST,id LIMIT 10")).rows;
+ for(const p of rows){try{
+  if(!KEDO_DRIVE_UUID_RE_.test(p.document_id))throw Error('HR_KEDO_INVALID_ID');
+  const bytes=await hrKedoGetPdf(p.document_id);
+  const fileId=await hrKedoGasUpload(p.document_id,bytes);
+  const fileUrl='https://drive.google.com/file/d/'+encodeURIComponent(fileId)+'/view';
+  await pool.query("UPDATE hr.kedo_timesheet_jobs SET file_id=$2,file_url=$3,archived_at=now(),error=NULL,checked_at=now(),updated_at=now() WHERE id=$1 AND state='COMPLETED'",[p.id,fileId,fileUrl]);
+ }catch(e){await pool.query('UPDATE hr.kedo_timesheet_jobs SET checked_at=now(),error=$2 WHERE id=$1',[p.id,String(e.message).slice(0,200)]);}}
+}
 async function hrKedoTick(){if(!hrKedoEnabled()||hrKedoBusy)return;hrKedoBusy=true;try{
  const cfg=hrKedoConfig();
  // A stale SENDING is uncertain: do not repeat the POST after restart/timeouts.
@@ -22025,8 +22079,9 @@ async function hrKedoTick(){if(!hrKedoEnabled()||hrKedoBusy)return;hrKedoBusy=tr
  attempted=true;const response=await fetch(cfg.url,{method:'POST',headers:{Authorization:'User-Token '+KEDO_TOKEN_},body:form,redirect:'error',signal:AbortSignal.timeout(90000)});if(!response.ok){const e=Error('KEDO_HTTP_'+response.status);e.definite=[400,401,403,404].includes(response.status);throw e;}const data=await response.json();if(!KEDO_DRIVE_UUID_RE_.test(data.document_id||''))throw Error('KEDO_DOCUMENT_ID_MISSING');
  await pool.query("UPDATE hr.kedo_timesheet_jobs SET state='SENT',document_id=$2,error=NULL,updated_at=now() WHERE id=$1",[j.id,data.document_id]);console.log('[KEDO TIMESHEET] SENT',j.id,data.document_id);
  }catch(e){await pool.query("UPDATE hr.kedo_timesheet_jobs SET state=$2,error=$3,updated_at=now() WHERE id=$1",[j.id,attempted&&!e.definite?'UNKNOWN':'ERROR',String(e.message).slice(0,200)]);console.error('[KEDO TIMESHEET] ERROR',j.id,e.message);}}
- const pending=(await pool.query("SELECT id,document_id FROM hr.kedo_timesheet_jobs WHERE state IN ('SENT','DRAFT','CONVERTING','IN_PROCESS') AND document_id IS NOT NULL ORDER BY checked_at NULLS FIRST,id LIMIT 20")).rows;
- for(const p of pending){try{const response=await fetch(cfg.url+'/'+p.document_id,{headers:{Authorization:'User-Token '+KEDO_TOKEN_},redirect:'error',signal:AbortSignal.timeout(15000)});if(!response.ok)throw Error('KEDO_HTTP_'+response.status);const data=await response.json();if(!['DRAFT','CONVERTING','IN_PROCESS','COMPLETED','REJECTED','REVOKED'].includes(data.status))throw Error('KEDO_UNKNOWN_STATUS');await pool.query('UPDATE hr.kedo_timesheet_jobs SET state=$2,checked_at=now(),error=NULL,updated_at=now() WHERE id=$1',[p.id,data.status]);}catch(e){await pool.query('UPDATE hr.kedo_timesheet_jobs SET checked_at=now(),error=$2 WHERE id=$1',[p.id,String(e.message).slice(0,200)]);}}
+ const pending=(await pool.query("SELECT id,document_id FROM hr.kedo_timesheet_jobs WHERE state IN ('SENT','DRAFT','CONVERTING','IN_PROCESS','ON_SIGN') AND document_id IS NOT NULL ORDER BY checked_at NULLS FIRST,id LIMIT 20")).rows;
+ for(const p of pending){try{const response=await fetch(cfg.url+'/'+p.document_id,{headers:{Authorization:'User-Token '+KEDO_TOKEN_},redirect:'error',signal:AbortSignal.timeout(15000)});if(!response.ok)throw Error('KEDO_HTTP_'+response.status);const data=await response.json();if(!['DRAFT','CONVERTING','IN_PROCESS','ON_SIGN','COMPLETED','REJECTED','REVOKED'].includes(data.status))throw Error('KEDO_UNKNOWN_STATUS');await pool.query('UPDATE hr.kedo_timesheet_jobs SET state=$2,checked_at=now(),error=NULL,updated_at=now() WHERE id=$1',[p.id,data.status]);}catch(e){await pool.query('UPDATE hr.kedo_timesheet_jobs SET checked_at=now(),error=$2 WHERE id=$1',[p.id,String(e.message).slice(0,200)]);}}
+ await hrKedoArchive();
  }catch(e){console.error('[KEDO TIMESHEET] WORKER',e.message);}finally{hrKedoBusy=false;}}
 if(hrKedoEnabled()){setInterval(hrKedoTick,60000).unref();setTimeout(hrKedoTick,10000).unref();}
 
