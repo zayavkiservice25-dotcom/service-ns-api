@@ -21932,6 +21932,27 @@ async function hrSqlGrants(db,t,l,m,today){let rows=(await db.query(`SELECT id,t
 async function hrSqlCells(db,d){if(!d)return [];return (await db.query(`SELECT *,to_char(work_date,'YYYY-MM-DD') AS "day" FROM hr.timesheet_days WHERE timesheet_id=$1`,[d.id])).rows;}
 async function hrSqlCompleteness(db,t,m,d){let cells=await hrSqlCells(db,d),set=new Set(cells.map(x=>x.employee_id+'|'+x.day)),missing=[];for(const e of t.people)for(let i=1;i<=hrSqlDays(m);i++){let date=m+'-'+String(i).padStart(2,'0');if(!set.has(e.id+'|'+date))missing.push(e.fio+' — '+date);}let total=t.people.length*hrSqlDays(m);return {ok:!missing.length&&total>0,total,filled:total-missing.length,missing_count:missing.length,duplicate_count:0,examples:missing.slice(0,12),duplicate_examples:[]};}
 async function hrSqlEnsure(db,t,m,l){return (await db.query(`INSERT INTO hr.timesheets(template_id,month,created_by,status) VALUES($1,$2::date,$3,'Черновик') ON CONFLICT(template_id,month) DO UPDATE SET updated_at=now() RETURNING *`,[t.id,m+'-01',l])).rows[0];}
+// Restored legacy timesheet calculation rules (08.12.2026).
+function TSR_getHoursByTypeAndLetter_(typeValue, letterValue, digitValue) {
+  const type = String(typeValue || '').trim().toUpperCase();
+  const letter = String(letterValue || '').trim().toUpperCase();
+  if (type === 'ГПХ') return letter === 'Я' ? (Number(digitValue) || 0) : 0;
+  const map = {'5':5,'7':7,'8':8,'Н':0,'Б':0,'ПУСТО':0,'А':0,'О':0,'БС':0,'Р':0,'В':0,'К':8,'П':0,'У':0,'ВК':0,'ПК':0,'РВ*1,5':12,'РП*1,5':12,'РВК*1,5':12,'РПК*1,5':12};
+  return Object.prototype.hasOwnProperty.call(map,letter) ? map[letter] : 0;
+}
+function TSR_getDisplayByTypeAndLetter_(typeValue, letterValue, digitValue) {
+  const type = String(typeValue || '').trim().toUpperCase();
+  const letter = String(letterValue || '').trim().toUpperCase();
+  const digit = String(digitValue || '').trim();
+  if (!letter) return '';
+  if (type === 'ГПХ') {
+    if (letter === 'Я') return digit ? 'Я\n'+digit : 'Я';
+    const map = {'Н':'Н','Б':'0','ПУСТО':'Пусто','А':'0','О':'0','БС':'0','Р':'0','В':'В','8':'0','К':'0','П':'П','У':'0','ВК':'0','ПК':'0','РВ*1,5':'0','РП*1,5':'0','РВК*1,5':'0','РПК*1,5':'0'};
+    return Object.prototype.hasOwnProperty.call(map,letter) ? map[letter] : '';
+  }
+  if (letter === 'ПУСТО') return 'Пусто';
+  return ['5','7','8','Н','Б','А','О','БС','Р','В','К','П','У','ВК','ПК','РВ*1,5','РП*1,5','РВК*1,5','РПК*1,5'].includes(letter) ? letter : '';
+}
 function hrSqlCode(td,c){const g=td==='ГПХ';const allowed=g?['10','11','Н','Пусто','В','П']:['Н','Б','Пусто','А','О','БС','Р','В','5','7','8','К','П','У','ВК','ПК','РВ*1,5','РП*1,5','РВК*1,5','РПК*1,5'];if(!allowed.includes(c))hrSqlFail('Недопустимый код: '+c);return g&&['10','11'].includes(c)?['Я',c]:[c,c];}
 async function hrSqlReport(db,t,m,d){let cells=await hrSqlCells(db,d),pay=d?(await db.query('SELECT * FROM hr.timesheet_payments WHERE timesheet_id=$1',[d.id])).rows:[];let rows=t.people.map(e=>{let p=pay.find(x=>String(x.employee_id)===String(e.id))||{},r={fio:e.fio,position:e.position||'',org:e.org,group:e.grp,type:e.td,object:t.object,month:m,days:{},totalDays:0,totalHours:0,totalDays1:0,totalDays2:0,totalHours1:0,totalHours2:0,payDog:Number(p.pay_dog)||0,reward:Number(p.reward)||0,payout:Number(p.payout)||0,komandDays:0,vacationDays:0,unpaidDays:0,sickDays:0,progulDays:0};for(const c of cells.filter(x=>String(x.employee_id)===String(e.id))){let n=+c.day.slice(-2),letter=c.letter||c.day_code,digit=c.digit||c.day_code,h=TSR_getHoursByTypeAndLetter_(e.td,letter,digit),worked=e.td==='ГПХ'?letter==='Я'&&h>0:['5','7','8','К','РВ*1,5','РП*1,5','РВК*1,5','РПК*1,5'].includes(letter),half=n<=15?1:2;r.days[n]={letter,digit,type:e.td,code:c.day_code,display:TSR_getDisplayByTypeAndLetter_(e.td,letter,digit)};r.totalHours+=h;r['totalHours'+half]+=h;if(worked){r.totalDays++;r['totalDays'+half]++;}let stat={К:'komandDays',О:'vacationDays',БС:'unpaidDays',Б:'sickDays',П:'progulDays'}[letter];if(stat&&e.td==='ТД')r[stat]++;}return r;});return {rows,monthLabel:m,daysInMonth:hrSqlDays(m),object:t.object,org:t.legal_entity,group:t.group_name,type:t.td_type};}
 async function hrSqlLog(db,d,s,action,comment){await db.query('INSERT INTO hr.approval_history(timesheet_id,revision,stage,login,fio,action,comment) VALUES($1,$2,$3,$4,$5,$6,$7)',[d.id,d.revision,String(s.step??''),s.login,s.fio,action,comment||'']);}
