@@ -22012,7 +22012,53 @@ async function hrKedoPdf(s){
  cols.push(['2 пол.',32],['Дни',28],['Часы',32]);if(gph)cols.push(['Оплата',64],['Вознаграждение',74],['К выплате',64]);
  const factor=Math.min(1,(1190-48)/cols.reduce((a,c)=>a+c[1],0));cols.forEach(c=>c[1]*=factor);
  let y=0;const row=(values,header=false)=>{doc.fontSize(header?7:7);let h=Math.max(19,...values.map((v,i)=>doc.heightOfString(String(v??''),{width:cols[i][1]-4,align:i<2?'left':'center'})+6));if(y+h>doc.page.height-30){if(header)throw Error('HR_KEDO_HEADER_TOO_LARGE');page();}let x=24;values.forEach((v,i)=>{const w=cols[i][1];if(header)doc.rect(x,y,w,h).fillAndStroke('#eeeeee','#555555');else doc.rect(x,y,w,h).stroke('#555555');doc.fillColor('#111111').text(String(v??''),x+2,y+3,{width:w-4,align:i<2?'left':'center',lineBreak:true});x+=w;});y+=h;};
- const page=()=>{doc.addPage();doc.font(font).fillColor('#111111').fontSize(13).text('Табель учёта рабочего времени — '+s.name,{align:'center'});doc.fontSize(9).text([s.number,s.month,r.org,r.object,r.group,r.type].filter(Boolean).join(' | '),{align:'center'});y=doc.y+10;row(cols.map(c=>c[0]),true);};
+ const months=['Январь','Февраль','Март','Апрель','Май','Июнь','Июль','Август','Сентябрь','Октябрь','Ноябрь','Декабрь'];
+ const monthKey=String(s.month||r.monthLabel||'');
+ const monthMatch=/^(\d{4})-(0[1-9]|1[0-2])$/.exec(monthKey);
+ const monthText=monthMatch?months[Number(monthMatch[2])-1]+' '+monthMatch[1]+' г.':monthKey;
+ const title=gph?'Реестр предоставляемых работ-услуг по договору возмездного оказания услуг':'Табель учета рабочего времени';
+ const page=()=>{
+   doc.addPage();doc.font(font).fillColor('#111111');
+   const left=24,labelW=90,valueW=180,tableW=cols.reduce((a,c)=>a+c[1],0);
+   let top=24;
+   const orgKey=String(r.org||'').trim().toLocaleLowerCase('ru').replace(/\s+/g,' ');
+   const companies=new Map([
+     ['сервис нс',['СЕРВИС НС','Сервис НС']],
+     ['ск жилой дом',['СК Жилой дом','СК Жилой дом']],
+     ['sapa asphalt',['Sapa asphalt','Sapa asphalt']]
+   ]);
+   const company=companies.get(orgKey);
+   if(company){
+     const boldFont=font.replace(/DejaVuSans\.ttf$/,'DejaVuSans-Bold.ttf');
+     doc.font(boldFont!==font&&fs.existsSync(boldFont)?boldFont:font).fontSize(15);
+     const companyLines=['«'+company[0]+'» Жауапкершілігі Шектеулі Серіктестігі','Товарищество с ограниченной ответственностью «'+company[1]+'»'];
+     for(const line of companyLines){
+       const h=doc.heightOfString(line,{width:doc.page.width-48,align:'center'});
+       doc.text(line,left,top,{width:doc.page.width-48,align:'center'});
+       top+=h+5;
+     }
+     top+=12;
+     doc.font(font);
+   }
+   const titleX=left+labelW+valueW+16,titleW=tableW-labelW-valueW-32;
+   doc.fontSize(12);
+   const titleH=doc.heightOfString(title,{width:titleW,align:'center'});
+   doc.text(title,titleX,top,{width:titleW,align:'center'});
+   doc.fontSize(9);
+   const info=[['Организация',r.org],['Месяц',monthText],['Участок',r.object]];
+   let metaY=top;
+   for(const [label,raw] of info){
+     const value=String(raw??'');
+     const h=Math.max(19,doc.heightOfString(value,{width:valueW-10})+8);
+     doc.rect(left,metaY,labelW,h).fillAndStroke('#f2f2f2','#555555');
+     doc.rect(left+labelW,metaY,valueW,h).stroke('#555555');
+     doc.fillColor('#111111').text(label,left+5,metaY+4,{width:labelW-10});
+     doc.text(value,left+labelW+5,metaY+4,{width:valueW-10});
+     metaY+=h;
+   }
+   y=Math.max(metaY,top+titleH)+5;
+   row(cols.map(c=>c[0]),true);
+ };
  page();for(const a of r.rows){const v=[a.fio,a.position||''];for(let i=1;i<=n;i++){v.push(a.days?.[i]?.display||'');if(i===15)v.push(a.totalDays1+' / '+a.totalHours1);}v.push(a.totalDays2+' / '+a.totalHours2,a.totalDays,a.totalHours);if(gph)v.push(a.payDog,a.reward,a.payout);row(v);}
  y+=18;for(const person of s.signers){if(y>doc.page.height-70){doc.addPage();doc.font(font);y=28;}const action=Number(person.step)===3?'Утверждено':'Согласовано';const h=s.history.filter(x=>x.login===person.login&&[action,'Ответственный отправил','Автосогласование ответственного'].includes(x.action)).at(-1);doc.fontSize(10).text([person.fio||person.name,action,h?.at||''].join(' — '),24,y,{width:doc.page.width-48});y=doc.y+5;}
  doc.end();return finished;
