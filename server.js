@@ -20663,9 +20663,33 @@ let kedoDriveBusy_ = false;
 const KEDO_DRIVE_UUID_RE_ = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const KEDO_DRIVE_FOLDER_ = String(process.env.GOOGLE_DRIVE_FOLDER_ID||'').trim();
 function kedoDriveConfigured_(){
-  return Boolean(KEDO_ROOT_ && KEDO_TOKEN_ &&
+  return Boolean(KEDO_ROOT_ && KEDO_TOKEN_ && (kedoGasBridgeEnabled_() || (
     process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET &&
-    process.env.GOOGLE_REFRESH_TOKEN && KEDO_DRIVE_FOLDER_);
+    process.env.GOOGLE_REFRESH_TOKEN && KEDO_DRIVE_FOLDER_)));
+}
+// Optional Apps Script bridge for KEDO PDF storage, without Google OAuth on Render.
+function kedoGasBridgeEnabled_(){
+  return Boolean(String(process.env.KEDO_GAS_URL||'').trim() && String(process.env.KEDO_GAS_SECRET||'').length>=32 && KEDO_DRIVE_FOLDER_);
+}
+async function kedoGasUpload_(documentId,bytes){
+  if(!KEDO_DRIVE_UUID_RE_.test(documentId))throw new Error('KEDO_INVALID_DOCUMENT_ID');
+  const url=new URL(String(process.env.KEDO_GAS_URL||''));
+  if(url.origin!=='https://script.google.com'||!/^\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(url.pathname)||url.search||url.hash||url.username||url.password)throw new Error('KEDO_GAS_URL_INVALID');
+  const timestamp=String(Date.now());
+  const base64=bytes.toString('base64');
+  const digest=crypto.createHash('sha256').update(base64,'utf8').digest('hex');
+  const signature=crypto.createHmac('sha256',process.env.KEDO_GAS_SECRET).update([timestamp,documentId,KEDO_DRIVE_FOLDER_,digest].join('\n')).digest('hex');
+  const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({timestamp,documentId,folderId:KEDO_DRIVE_FOLDER_,base64,signature}),redirect:'manual',signal:AbortSignal.timeout(90000)});
+  let response=r;
+  if([301,302,303].includes(r.status)){
+    const next=new URL(r.headers.get('location')||'');
+    if(next.origin!=='https://script.googleusercontent.com'||next.username||next.password)throw new Error('KEDO_GAS_REDIRECT_INVALID');
+    response=await fetch(next,{redirect:'error',signal:AbortSignal.timeout(30000)});
+  }
+  if(!response.ok)throw new Error('KEDO_GAS_HTTP_'+response.status);
+  const j=await response.json();
+  if(!j.ok||! /^[A-Za-z0-9_-]{10,200}$/.test(String(j.fileId||'')))throw new Error('KEDO_GAS_'+String(j.error||'INVALID_RESPONSE').replace(/[^A-Z0-9_]/g,'').slice(0,80));
+  return j.fileId;
 }
 async function kedoDriveGoogleToken_(){
   const form = new URLSearchParams({
@@ -20718,6 +20742,7 @@ async function kedoDriveGetPdf_(documentId){
   return bytes;
 }
 async function kedoDriveUpload_(token,documentId,bytes){
+  if(kedoGasBridgeEnabled_())return kedoGasUpload_(documentId,bytes);
   // Поиск по имени защищает от дубликатов при сбое между загрузкой и записью БД.
   const fileName='KEDO_prikaz_'+documentId+'.pdf';
   const q="name = '"+fileName+"' and '"+KEDO_DRIVE_FOLDER_.replace(/'/g,'')+"' in parents and trashed = false";
@@ -20787,7 +20812,7 @@ async function kedoDriveSyncSignedOrders_(){
       if(matches.length!==1){console.warn('[KEDO DRIVE] multiple completed orders',appId);continue;}
       const documentId=matches[0].id;
       try{
-        if(!googleToken)googleToken=await kedoDriveGoogleToken_();
+        if(!kedoGasBridgeEnabled_()&&!googleToken)googleToken=await kedoDriveGoogleToken_();
         const bytes=await kedoDriveGetPdf_(documentId);
         const fileId=await kedoDriveUpload_(googleToken,documentId,bytes);
         const fileUrl='https://drive.google.com/file/d/'+encodeURIComponent(fileId)+'/view';
@@ -20818,7 +20843,7 @@ let kedoOrderPdfBusy_ = false;
 async function kedoOrderPdfSync_(){
   if(!KEDO_ORDER_FINANCE_ENABLED_ || kedoOrderPdfBusy_)return;
   if(!kedoDriveConfigured_()){
-    console.warn('[KEDO ORDER PDF] NOT_CONFIGURED: verify KEDO credentials and GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN, GOOGLE_DRIVE_FOLDER_ID');
+    console.warn('[KEDO ORDER PDF] NOT_CONFIGURED: verify KEDO credentials, GOOGLE_DRIVE_FOLDER_ID and KEDO_GAS_URL/KEDO_GAS_SECRET or Google OAuth');
     return;
   }
   kedoOrderPdfBusy_ = true;
@@ -20834,7 +20859,7 @@ async function kedoOrderPdfSync_(){
       ORDER BY l.created_at ASC
       LIMIT 50`);
     if(!targets.rows.length)return;
-    let googleToken=null;
+    let googleToken=kedoGasBridgeEnabled_()?null:await kedoDriveGoogleToken_();
     for(const row of targets.rows){
       try{
         if(!KEDO_DRIVE_UUID_RE_.test(row.document_id)){
@@ -20842,7 +20867,7 @@ async function kedoOrderPdfSync_(){
           continue;
         }
         const bytes=await kedoDriveGetPdf_(row.document_id);
-        if(!googleToken)googleToken=await kedoDriveGoogleToken_();
+        if(!kedoGasBridgeEnabled_()&&!googleToken)googleToken=await kedoDriveGoogleToken_();
         // Название файла зависит от ID КЭДО: повторная проверка не создаёт дубли в Drive.
         const fileId=await kedoDriveUpload_(googleToken,row.document_id,bytes);
         const fileUrl='https://drive.google.com/file/d/'+encodeURIComponent(fileId)+'/view';
