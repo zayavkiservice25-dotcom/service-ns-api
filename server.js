@@ -4320,7 +4320,7 @@ app.get("/request-list", async (req, res) => {
 
     if (login === "i_madina") {
       if (!await getAuthenticatedFtUserOrLogin(req, login)) return res.status(401).json({success:false,error:"Войдите заново"});
-      whereSql = `WHERE id IN (SELECT i.request_id FROM public.request_items i JOIN public.ft f ON f.id_ft=i.id_ft WHERE lower(trim(f.legal_entity))='ozgemusic')`;
+      whereSql = `WHERE id IN (SELECT i.request_id FROM public.request_items i JOIN public.ft f ON f.id_ft=i.id_ft WHERE lower(trim(f.legal_entity)) IN ('ozgemusic', 'ип aman'))`;
     } else if (login === "a_zaitova") {
       // Просмотр всех ЮрЛиц. Ограничения согласования остаются в обработчике действий.
       whereSql = "";
@@ -4572,7 +4572,7 @@ app.get("/request-list", async (req, res) => {
         ON cur.zvk_row_id = i.zvk_row_id
 
       WHERE i.request_id = ANY($1::bigint[])
-        ${login === "i_madina" ? "AND lower(trim(cur.legal_entity)) = 'ozgemusic'" : ""}
+        ${login === "i_madina" ? "AND lower(trim(cur.legal_entity)) IN ('ozgemusic', 'ип aman')" : ""}
         AND lower(
           trim(
             COALESCE(cur.registry_flag, '')
@@ -7895,7 +7895,7 @@ app.get("/request-card", async (req, res) => {
       LEFT JOIN public.ft_zvk_current_v2 cur
         ON cur.zvk_row_id = i.zvk_row_id
       WHERE i.request_id = $1
-      ${madina ? "AND lower(trim(cur.legal_entity)) = 'ozgemusic'" : ""}
+      ${madina ? "AND lower(trim(cur.legal_entity)) IN ('ozgemusic', 'ип aman')" : ""}
       ORDER BY i.id ASC
     `, [id]);
     if (madina && !itemsRes.rowCount) return res.status(403).json({success:false,error:"Нет доступа к реестру"});
@@ -8938,7 +8938,7 @@ app.post("/request-items-paid-bulk", async (req, res) => {
 
     const forbidden = divisionCheck.rows.filter(row => {
       const legalEntity = String(row.legal_entity || "").replace(/\s+/g, " ").trim();
-      if (loginNorm === "i_madina") return String(row.ft_legal_entity || "").trim().toLowerCase() !== "ozgemusic";
+      if (loginNorm === "i_madina") return !["ozgemusic", "ип aman"].includes(String(row.ft_legal_entity || "").trim().toLowerCase());
       if (loginNorm === "s_zhasulan") return !ZHASULAN_DIVISIONS.has(legalEntity);
       if (loginNorm === "k_arailym") return false; // Арай видит и обрабатывает все дивизионы
       return false;
