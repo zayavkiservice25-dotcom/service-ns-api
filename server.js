@@ -4318,7 +4318,10 @@ app.get("/request-list", async (req, res) => {
     let whereSql = "";
     const params = [];
 
-    if (login === "a_zaitova") {
+    if (login === "i_madina") {
+      if (!await getAuthenticatedFtUserOrLogin(req, login)) return res.status(401).json({success:false,error:"Войдите заново"});
+      whereSql = `WHERE id IN (SELECT i.request_id FROM public.request_items i JOIN public.ft f ON f.id_ft=i.id_ft WHERE lower(trim(f.legal_entity))='ozgemusic')`;
+    } else if (login === "a_zaitova") {
       // Просмотр всех ЮрЛиц. Ограничения согласования остаются в обработчике действий.
       whereSql = "";
 
@@ -4569,6 +4572,7 @@ app.get("/request-list", async (req, res) => {
         ON cur.zvk_row_id = i.zvk_row_id
 
       WHERE i.request_id = ANY($1::bigint[])
+        ${login === "i_madina" ? "AND lower(trim(cur.legal_entity)) = 'ozgemusic'" : ""}
         AND lower(
           trim(
             COALESCE(cur.registry_flag, '')
@@ -7788,6 +7792,8 @@ app.post("/request-print-mark", async (req, res) => {
 
 app.get("/request-card", async (req, res) => {
   try {
+    const madina = String(req.query.login || "").trim().toLowerCase() === "i_madina";
+    if (madina && !await getAuthenticatedFtUserOrLogin(req, "i_madina")) return res.status(401).json({success:false,error:"Войдите заново"});
     const id = Number(req.query.id);
 
     if (!id) {
@@ -7889,8 +7895,10 @@ app.get("/request-card", async (req, res) => {
       LEFT JOIN public.ft_zvk_current_v2 cur
         ON cur.zvk_row_id = i.zvk_row_id
       WHERE i.request_id = $1
+      ${madina ? "AND lower(trim(cur.legal_entity)) = 'ozgemusic'" : ""}
       ORDER BY i.id ASC
     `, [id]);
+    if (madina && !itemsRes.rowCount) return res.status(403).json({success:false,error:"Нет доступа к реестру"});
 
     const itemsWithRoute = [];
 
@@ -8896,7 +8904,11 @@ app.post("/request-items-paid-bulk", async (req, res) => {
       return res.status(400).json({ success:false, error:"is_paid must be Да or Нет" });
     }
 
-    const canPay = ["k_arailym", "s_zhasulan", "b_erkin", "a_zaitova", "admin"].includes(loginNorm);
+    if (loginNorm === "i_madina") {
+      if (!await getAuthenticatedFtUserOrLogin(req, loginNorm, client)) return res.status(401).json({success:false,error:"Войдите заново"});
+      if (paidValue !== "Да") return res.status(403).json({success:false,error:"Доступно только Оплачено = Да"});
+    }
+    const canPay = ["i_madina", "k_arailym", "s_zhasulan", "b_erkin", "a_zaitova", "admin"].includes(loginNorm);
     if (!canPay) return res.status(403).json({ success:false, error:"Нет прав ставить Оплачено" });
 
     await client.query("BEGIN");
@@ -8906,6 +8918,7 @@ app.post("/request-items-paid-bulk", async (req, res) => {
         i.id AS request_item_id,
         i.zvk_row_id,
         COALESCE(NULLIF(trim(f.legal_entity), ''), NULLIF(trim(s.src_d), ''), '') AS legal_entity,
+        f.legal_entity AS ft_legal_entity,
         COALESCE(i.aray_paid, '') AS aray_paid
       FROM public.request_items i
       JOIN public.zvk z ON z.id = i.zvk_row_id
@@ -8925,12 +8938,14 @@ app.post("/request-items-paid-bulk", async (req, res) => {
 
     const forbidden = divisionCheck.rows.filter(row => {
       const legalEntity = String(row.legal_entity || "").replace(/\s+/g, " ").trim();
+      if (loginNorm === "i_madina") return String(row.ft_legal_entity || "").trim().toLowerCase() !== "ozgemusic";
       if (loginNorm === "s_zhasulan") return !ZHASULAN_DIVISIONS.has(legalEntity);
       if (loginNorm === "k_arailym") return false; // Арай видит и обрабатывает все дивизионы
       return false;
     });
 
     if (forbidden.length) {
+      await client.query("ROLLBACK");
       const divisions = [...new Set(forbidden.map(row => String(row.legal_entity || "").trim() || "Без дивизиона"))];
       return res.status(403).json({
         success:false,
