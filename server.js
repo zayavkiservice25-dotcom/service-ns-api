@@ -101,6 +101,12 @@ function generateTempPassword(length = 8) {
 // INIT DB + МИГРАЦИИ
 // =====================================================
 async function initDb()  {
+  await pool.query(`CREATE TABLE IF NOT EXISTS public.supplier_view_settings (
+  user_login text PRIMARY KEY,
+  hidden_columns jsonb NOT NULL DEFAULT '[]'::jsonb,
+  column_widths jsonb NOT NULL DEFAULT '{}'::jsonb,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);`);
   // sequences
   await pool.query(`CREATE SEQUENCE IF NOT EXISTS ft_id_seq START 1;`);
   await pool.query(`CREATE SEQUENCE IF NOT EXISTS zvk_id_seq START 1;`);
@@ -4318,10 +4324,7 @@ app.get("/request-list", async (req, res) => {
     let whereSql = "";
     const params = [];
 
-    if (login === "i_madina") {
-      if (!await getAuthenticatedFtUserOrLogin(req, login)) return res.status(401).json({success:false,error:"Войдите заново"});
-      whereSql = `WHERE id IN (SELECT i.request_id FROM public.request_items i JOIN public.ft f ON f.id_ft=i.id_ft WHERE lower(trim(f.legal_entity)) IN ('ozgemusic', 'ип aman'))`;
-    } else if (login === "a_zaitova") {
+    if (login === "a_zaitova") {
       // Просмотр всех ЮрЛиц. Ограничения согласования остаются в обработчике действий.
       whereSql = "";
 
@@ -4572,7 +4575,6 @@ app.get("/request-list", async (req, res) => {
         ON cur.zvk_row_id = i.zvk_row_id
 
       WHERE i.request_id = ANY($1::bigint[])
-        ${login === "i_madina" ? "AND lower(trim(cur.legal_entity)) IN ('ozgemusic', 'ип aman')" : ""}
         AND lower(
           trim(
             COALESCE(cur.registry_flag, '')
@@ -7792,8 +7794,6 @@ app.post("/request-print-mark", async (req, res) => {
 
 app.get("/request-card", async (req, res) => {
   try {
-    const madina = String(req.query.login || "").trim().toLowerCase() === "i_madina";
-    if (madina && !await getAuthenticatedFtUserOrLogin(req, "i_madina")) return res.status(401).json({success:false,error:"Войдите заново"});
     const id = Number(req.query.id);
 
     if (!id) {
@@ -7895,10 +7895,8 @@ app.get("/request-card", async (req, res) => {
       LEFT JOIN public.ft_zvk_current_v2 cur
         ON cur.zvk_row_id = i.zvk_row_id
       WHERE i.request_id = $1
-      ${madina ? "AND lower(trim(cur.legal_entity)) IN ('ozgemusic', 'ип aman')" : ""}
       ORDER BY i.id ASC
     `, [id]);
-    if (madina && !itemsRes.rowCount) return res.status(403).json({success:false,error:"Нет доступа к реестру"});
 
     const itemsWithRoute = [];
 
@@ -8904,11 +8902,7 @@ app.post("/request-items-paid-bulk", async (req, res) => {
       return res.status(400).json({ success:false, error:"is_paid must be Да or Нет" });
     }
 
-    if (loginNorm === "i_madina") {
-      if (!await getAuthenticatedFtUserOrLogin(req, loginNorm, client)) return res.status(401).json({success:false,error:"Войдите заново"});
-      if (paidValue !== "Да") return res.status(403).json({success:false,error:"Доступно только Оплачено = Да"});
-    }
-    const canPay = ["i_madina", "k_arailym", "s_zhasulan", "b_erkin", "a_zaitova", "admin"].includes(loginNorm);
+    const canPay = ["k_arailym", "s_zhasulan", "b_erkin", "a_zaitova", "admin"].includes(loginNorm);
     if (!canPay) return res.status(403).json({ success:false, error:"Нет прав ставить Оплачено" });
 
     await client.query("BEGIN");
@@ -8918,7 +8912,6 @@ app.post("/request-items-paid-bulk", async (req, res) => {
         i.id AS request_item_id,
         i.zvk_row_id,
         COALESCE(NULLIF(trim(f.legal_entity), ''), NULLIF(trim(s.src_d), ''), '') AS legal_entity,
-        f.legal_entity AS ft_legal_entity,
         COALESCE(i.aray_paid, '') AS aray_paid
       FROM public.request_items i
       JOIN public.zvk z ON z.id = i.zvk_row_id
@@ -8938,14 +8931,12 @@ app.post("/request-items-paid-bulk", async (req, res) => {
 
     const forbidden = divisionCheck.rows.filter(row => {
       const legalEntity = String(row.legal_entity || "").replace(/\s+/g, " ").trim();
-      if (loginNorm === "i_madina") return !["ozgemusic", "ип aman"].includes(String(row.ft_legal_entity || "").trim().toLowerCase());
       if (loginNorm === "s_zhasulan") return !ZHASULAN_DIVISIONS.has(legalEntity);
       if (loginNorm === "k_arailym") return false; // Арай видит и обрабатывает все дивизионы
       return false;
     });
 
     if (forbidden.length) {
-      await client.query("ROLLBACK");
       const divisions = [...new Set(forbidden.map(row => String(row.legal_entity || "").trim() || "Без дивизиона"))];
       return res.status(403).json({
         success:false,
@@ -22161,5 +22152,34 @@ async function hrKedoTick(){if(!hrKedoEnabled()||hrKedoBusy)return;hrKedoBusy=tr
  await hrKedoArchive();
  }catch(e){console.error('[KEDO TIMESHEET] WORKER',e.message);}finally{hrKedoBusy=false;}}
 if(hrKedoEnabled()){setInterval(hrKedoTick,60000).unref();setTimeout(hrKedoTick,10000).unref();}
+
+// Personal supplier table preferences. Identity comes only from the verified session.
+app.get('/lzk/supplier-view-settings', async (req,res) => {
+  try {
+    const u=await getAuthenticatedFtUser(req);
+    if(!u) return res.status(401).json({success:false,error:'Войдите заново'});
+    const r=await pool.query('SELECT hidden_columns,column_widths FROM public.supplier_view_settings WHERE user_login=$1',[u.login.trim().toLowerCase()]);
+    res.set('Cache-Control','no-store').json({success:true,settings:r.rows[0]||null});
+  } catch(e){console.error('supplier view GET',e);res.status(500).json({success:false,error:'Не удалось загрузить настройки'});}
+});
+app.post('/lzk/supplier-view-settings', async (req,res) => {
+  try {
+    const u=await getAuthenticatedFtUser(req);
+    if(!u) return res.status(401).json({success:false,error:'Войдите заново'});
+    const {hidden_columns:h,column_widths:w}=req.body||{};
+    const validKey=k=>typeof k==='string' && /^[a-zA-Z0-9_]{1,80}$/.test(k) && !['__proto__','constructor','prototype'].includes(k);
+    if((h===undefined && w===undefined) ||
+       (h!==undefined && (!Array.isArray(h)||h.length>200||!h.every(validKey))) ||
+       (w!==undefined && (!w||typeof w!=='object'||Array.isArray(w)||Object.keys(w).length>200||!Object.entries(w).every(([k,v])=>validKey(k)&&Number.isInteger(v)&&v>=60&&v<=5000))))
+       return res.status(400).json({success:false,error:'Некорректные настройки'});
+    await pool.query(`INSERT INTO public.supplier_view_settings(user_login,hidden_columns,column_widths)
+      VALUES($1,COALESCE($2::jsonb,'[]'::jsonb),COALESCE($3::jsonb,'{}'::jsonb))
+      ON CONFLICT(user_login) DO UPDATE SET
+      hidden_columns=COALESCE($2::jsonb,supplier_view_settings.hidden_columns),
+      column_widths=COALESCE($3::jsonb,supplier_view_settings.column_widths),updated_at=now()`,
+      [u.login.trim().toLowerCase(),h===undefined?null:JSON.stringify([...new Set(h)]),w===undefined?null:JSON.stringify(w)]);
+    res.json({success:true});
+  }catch(e){console.error('supplier view POST',e);res.status(500).json({success:false,error:'Не удалось сохранить настройки'});}
+});
 
 app.listen(PORT, () => console.log("Server started on port " + PORT));
