@@ -4324,16 +4324,7 @@ app.get("/request-list", async (req, res) => {
     let whereSql = "";
     const params = [];
 
-    if (login === "i_madina") {
-      const user = await getAuthenticatedFtUserOrLogin(req, login);
-      if (!user) return res.status(401).json({success:false,error:"Войдите заново в Service NS"});
-      params.push(["ozgemusic", "ип aman"]);
-      whereSql = `WHERE id IN (
-        SELECT i.request_id FROM public.request_items i
-        LEFT JOIN public.ft_zvk_current_v2 cur ON cur.zvk_row_id = i.zvk_row_id
-        WHERE lower(regexp_replace(COALESCE(NULLIF(trim(cur.legal_entity), ''), NULLIF(trim(i.src_d), ''), ''), '[[:space:]]+', ' ', 'g')) = ANY($1::text[])
-      )`;
-    } else if (login === "a_zaitova") {
+    if (login === "a_zaitova") {
       // Просмотр всех ЮрЛиц. Ограничения согласования остаются в обработчике действий.
       whereSql = "";
 
@@ -4590,9 +4581,8 @@ app.get("/request-list", async (req, res) => {
           )
         ) <> 'обнуление'
 
-      ${login === "i_madina" ? "AND lower(regexp_replace(COALESCE(NULLIF(trim(cur.legal_entity), ''), NULLIF(trim(i.src_d), ''), ''), '[[:space:]]+', ' ', 'g')) = ANY($2::text[])" : ""}
       ORDER BY h.id DESC, i.id ASC
-    `, login === "i_madina" ? [requestIds, params[0]] : [requestIds]);
+    `, [requestIds]);
 
     const flatRowsWithRoute = [];
 
@@ -8912,14 +8902,8 @@ app.post("/request-items-paid-bulk", async (req, res) => {
       return res.status(400).json({ success:false, error:"is_paid must be Да or Нет" });
     }
 
-    const canPay = ["k_arailym", "s_zhasulan", "b_erkin", "a_zaitova", "admin", "i_madina"].includes(loginNorm);
+    const canPay = ["k_arailym", "s_zhasulan", "b_erkin", "a_zaitova", "admin"].includes(loginNorm);
     if (!canPay) return res.status(403).json({ success:false, error:"Нет прав ставить Оплачено" });
-
-    if (loginNorm === "i_madina") {
-      const user = await getAuthenticatedFtUserOrLogin(req, loginNorm, client);
-      if (!user) return res.status(401).json({success:false,error:"Войдите заново в Service NS"});
-      if (paidValue !== "Да") return res.status(403).json({success:false,error:"Мадине доступно только Оплачено = Да"});
-    }
 
     await client.query("BEGIN");
 
@@ -8943,19 +8927,16 @@ app.post("/request-items-paid-bulk", async (req, res) => {
     }
 
     const ZHASULAN_DIVISIONS = new Set(["СК Жилой дом", "ИП КСС", "Smart Estate", "Sapa asphalt"]);
-    const MADINA_ENTITIES = new Set(["ozgemusic", "ип aman"]);
-    const isDelegated = row => ZHASULAN_DIVISIONS.has(String(row.legal_entity || "").replace(/\s+/g, " ").trim()) || MADINA_ENTITIES.has(String(row.legal_entity || "").replace(/\s+/g, " ").trim().toLowerCase());
+    const DELEGATED_DIVISIONS = new Set([...ZHASULAN_DIVISIONS]);
 
     const forbidden = divisionCheck.rows.filter(row => {
       const legalEntity = String(row.legal_entity || "").replace(/\s+/g, " ").trim();
-      if (loginNorm === "i_madina") return !MADINA_ENTITIES.has(legalEntity.toLowerCase());
       if (loginNorm === "s_zhasulan") return !ZHASULAN_DIVISIONS.has(legalEntity);
       if (loginNorm === "k_arailym") return false; // Арай видит и обрабатывает все дивизионы
       return false;
     });
 
     if (forbidden.length) {
-      await client.query("ROLLBACK");
       const divisions = [...new Set(forbidden.map(row => String(row.legal_entity || "").trim() || "Без дивизиона"))];
       return res.status(403).json({
         success:false,
@@ -8991,10 +8972,15 @@ app.post("/request-items-paid-bulk", async (req, res) => {
       throw new Error("Оплачено можно ставить только после утверждения Ермека");
     }
 
-    // Жасулан и Мадина завершают оплату независимо от отметки Арай.
+    // Жасулан завершает оплату независимо от отметки Арай.
 
     if (loginNorm === "k_arailym") {
-      const ownRows = divisionCheck.rows.filter(row => !isDelegated(row));
+      const delegatedRows = divisionCheck.rows.filter(row =>
+        DELEGATED_DIVISIONS.has(String(row.legal_entity || "").replace(/\s+/g, " ").trim())
+      );
+      const ownRows = divisionCheck.rows.filter(row =>
+        !DELEGATED_DIVISIONS.has(String(row.legal_entity || "").replace(/\s+/g, " ").trim())
+      );
 
       // Отметка Арай сохраняется только в request_items — обычную FT не меняет.
       await client.query(`
@@ -21886,7 +21872,7 @@ app.post('/contracts/drafts/:no/workflow',async(req,res)=>{
    if(route.some(x=>x.login===a.login))return res.status(409).json({success:false,message:'Юрист не может согласовывать собственный договор на другом этапе'});
    if((await db.query('SELECT 1 FROM contracts.draft_approvals WHERE draft_id=$1 AND revision=$2',[d.id,d.revision])).rowCount)return res.status(409).json({success:false,message:'Для повторной отправки сформируйте новую редакцию'});
    data.flowSteps=[];
-   for(let i=0;i<route.length;i++){const {login,role,name,who}=route[i];await db.query('INSERT INTO contracts.draft_approvals(draft_id,revision,step_no,role_code,approver_login,status,started_at) VALUES($1,$2,$3,$4,$5,$6,$7)',[d.id,d.revision,i+1,role,login,i===0?'pending':'waiting',i===0?stamp:null]);data.flowSteps.push({name,who,login,kind:'appr',st:i===0?'cur':'wait',since:i===0?day:'',lim:3,note:''});}
+   for(let i=0;i<route.length;i++){const {login,role,name,who}=route[i];await db.query('INSERT INTO contracts.draft_approvals(draft_id,revision,step_no,role_code,approver_login,status,started_at) VALUES($1,$2,$3,$4,$5,$6,$7)',[d.id,d.revision,i+1,role,login,i===0?'pending':'waiting',i===0?stamp:null]);data.flowSteps.push({name,who,login,kind:'appr',st:i===0?'cur':'wait',since:i===0?day:'',lim:1,note:''});}
    data.flowStatus='appr';delete data.pilot;
   }else{
    if(state!=='appr')return res.status(409).json({success:false,message:'Договор не на согласовании'});
@@ -22197,3 +22183,4 @@ app.post('/lzk/supplier-view-settings', async (req,res) => {
 });
 
 app.listen(PORT, () => console.log("Server started on port " + PORT));
+aaaaaaaa
