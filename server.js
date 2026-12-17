@@ -19776,7 +19776,7 @@ app.post('/hr/trips/hr-confirm',hrApiGuard_,async(req,res)=>{
   const pdfUrl=await hrDriveCreatePdf_(trip,number,date); // сначала PDF на Google Drive
   const ft=await c.query(`INSERT INTO public.ft
    (id_ft,input_date,input_name,legal_entity,"object",contractor,pay_purpose,dds_article,contract_no,invoice_no,invoice_date,invoice_pdf,sum_ft,source_type)
-   VALUES('FT'||nextval('public.ft_id_seq'),now(),'a_zaitova',$1,'Командировка',$2,$3,'103. Командировочные','Без договора',$4,$5::date,$6,$7,'HR_TRIP') RETURNING id_ft`,
+   VALUES('FT'||nextval('public.ft_id_seq'),now(),'e_gulsara',$1,'Командировка',$2,$3,'103. Командировочные','Без договора',$4,$5::date,$6,$7,'HR_TRIP') RETURNING id_ft`,
    [trip.legal_entity,trip.employee_name,'Служебная командировка: '+String(trip.travel_route||trip.destination_city||'').trim()+' с '+hrOrderDate_(trip.date_from)+' по '+hrOrderDate_(trip.date_to),number,date,pdfUrl,trip.total_amount]);
   const idFt=ft.rows[0].id_ft;
   const z=await c.query(`INSERT INTO public.zvk(id_ft,id_zvk,zvk_date,zvk_name,to_pay,request_flag)
@@ -20203,7 +20203,7 @@ async function kedoOrderFinanceRun_(){
         if((await c.query('SELECT 1 FROM hr.kedo_order_finance_links WHERE document_id=$1::uuid',[order.id])).rowCount){await c.query('ROLLBACK');continue;}
         const ft=await c.query(`INSERT INTO public.ft
           (id_ft,input_date,input_name,legal_entity,"object",contractor,pay_purpose,dds_article,contract_no,invoice_no,invoice_date,sum_ft,source_type)
-          VALUES('FT'||nextval('public.ft_id_seq'),now(),'a_zaitova',$1,'Командировка',$2,$3,'103. Командировочные','Без договора',$4,(now() AT TIME ZONE 'Asia/Almaty')::date,$5,'KEDO_ORDER') RETURNING id_ft`,
+          VALUES('FT'||nextval('public.ft_id_seq'),now(),'e_gulsara',$1,'Командировка',$2,$3,'103. Командировочные','Без договора',$4,(now() AT TIME ZONE 'Asia/Almaty')::date,$5,'KEDO_ORDER') RETURNING id_ft`,
           [entity,missionPerson,purpose,String(order.order_number||'Приказ'),amount]);
         const idFt=ft.rows[0].id_ft;
         const z=await c.query(`INSERT INTO public.zvk(id_ft,id_zvk,zvk_date,zvk_name,to_pay,request_flag)
@@ -20443,7 +20443,7 @@ async function kedoFinanceSync_(){
       const pdfLink=pdf&&typeof pdf.link==='string'&&pdf.link.startsWith('https://sns.doodocs.kz/')?pdf.link:null;
       const ft=await client.query(`INSERT INTO public.ft
        (id_ft,input_date,input_name,legal_entity,"object",contractor,pay_purpose,dds_article,contract_no,invoice_no,invoice_date,invoice_pdf,sum_ft,source_type)
-       VALUES ('FT'||nextval('public.ft_id_seq'),now(),'a_zaitova','Сервис НС','Командировка',
+       VALUES ('FT'||nextval('public.ft_id_seq'),now(),'e_gulsara','Сервис НС','Командировка',
          $1,$2,'103. Командировочные','Без договора','Приказ',(now() AT TIME ZONE 'Asia/Almaty')::date,$3,$4,'KEDO')
        RETURNING id_ft`,[employee,'Служебная командировка с '+data.start+' по '+data.end,null,data.total]);
       const idFt=ft.rows[0].id_ft;
@@ -22183,4 +22183,3 @@ app.post('/lzk/supplier-view-settings', async (req,res) => {
 });
 
 app.listen(PORT, () => console.log("Server started on port " + PORT));
-aaaaaaaa
