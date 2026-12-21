@@ -22047,11 +22047,11 @@ async function hrKedoPdf(s){
  const doc=new PDFDocument({size:'A3',layout:'landscape',margin:24,autoFirstPage:false});
  const chunks=[];const finished=new Promise((resolve,reject)=>{doc.on('data',x=>chunks.push(x));doc.on('end',()=>resolve(Buffer.concat(chunks)));doc.on('error',reject);});
  const r=s.report,n=r.daysInMonth,gph=String(r.type).trim().toUpperCase()==='ГПХ';
- const cols=[['ФИО',145],['Должность',115]];
+ const cols=[['№',24],['ФИО',145],['Должность',115]];
  for(let i=1;i<=n;i++){cols.push([String(i),24]);if(i===15)cols.push(['1 пол.',32]);}
  cols.push(['2 пол.',32],['Дни',28],['Часы',32]);if(gph)cols.push(['Оплата',64],['Вознаграждение',74],['К выплате',64]);
  const factor=Math.min(1,(1190-48)/cols.reduce((a,c)=>a+c[1],0));cols.forEach(c=>c[1]*=factor);
- let y=0;const row=(values,header=false)=>{doc.fontSize(header?7:7);let h=Math.max(19,...values.map((v,i)=>doc.heightOfString(String(v??''),{width:cols[i][1]-4,align:i<2?'left':'center'})+6));if(y+h>doc.page.height-30){if(header)throw Error('HR_KEDO_HEADER_TOO_LARGE');page();}let x=24;values.forEach((v,i)=>{const w=cols[i][1];if(header)doc.rect(x,y,w,h).fillAndStroke('#eeeeee','#555555');else doc.rect(x,y,w,h).stroke('#555555');doc.fillColor('#111111').text(String(v??''),x+2,y+3,{width:w-4,align:i<2?'left':'center',lineBreak:true});x+=w;});y+=h;};
+ let y=0;const row=(values,header=false)=>{doc.fontSize(header?7:7);let h=Math.max(19,...values.map((v,i)=>doc.heightOfString(String(v??''),{width:cols[i][1]-4,align:(i===1||i===2)?'left':'center'})+6));if(y+h>doc.page.height-30){if(header)throw Error('HR_KEDO_HEADER_TOO_LARGE');page();}let x=24;values.forEach((v,i)=>{const w=cols[i][1];if(header)doc.rect(x,y,w,h).fillAndStroke('#eeeeee','#555555');else doc.rect(x,y,w,h).stroke('#555555');doc.fillColor('#111111').text(String(v??''),x+2,y+3,{width:w-4,align:(i===1||i===2)?'left':'center',lineBreak:true});x+=w;});y+=h;};
  const months=['Январь','Февраль','Март','Апрель','Май','Июнь','Июль','Август','Сентябрь','Октябрь','Ноябрь','Декабрь'];
  const monthKey=String(s.month||r.monthLabel||'');
  const monthMatch=/^(\d{4})-(0[1-9]|1[0-2])$/.exec(monthKey);
@@ -22099,7 +22099,7 @@ async function hrKedoPdf(s){
    y=Math.max(metaY,top+titleH)+5;
    row(cols.map(c=>c[0]),true);
  };
- page();for(const a of r.rows){const v=[a.fio,a.position||''];for(let i=1;i<=n;i++){v.push(a.days?.[i]?.display||'');if(i===15)v.push(a.totalDays1+' / '+a.totalHours1);}v.push(a.totalDays2+' / '+a.totalHours2,a.totalDays,a.totalHours);if(gph)v.push(a.payDog,a.reward,a.payout);row(v);}
+ page();for(const [index,a] of r.rows.entries()){const v=[index+1,a.fio,a.position||''];for(let i=1;i<=n;i++){v.push(a.days?.[i]?.display||'');if(i===15)v.push(a.totalDays1+' / '+a.totalHours1);}v.push(a.totalDays2+' / '+a.totalHours2,a.totalDays,a.totalHours);if(gph)v.push(a.payDog,a.reward,a.payout);row(v);}
  y+=18;for(const person of s.signers){if(y>doc.page.height-70){doc.addPage();doc.font(font);y=28;}const action=Number(person.step)===3?'Утверждено':'Согласовано';const h=s.history.filter(x=>x.login===person.login&&[action,'Ответственный отправил','Автосогласование ответственного'].includes(x.action)).at(-1);doc.fontSize(10).text([person.fio||person.name,action,h?.at||''].join(' — '),24,y,{width:doc.page.width-48});y=doc.y+5;}
  doc.end();return finished;
 }
