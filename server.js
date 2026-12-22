@@ -5938,8 +5938,8 @@ if (isAdmin || isAll) {
     if (!['all', 'lzk'].includes(ftView)) {
       return res.status(400).json({ success:false, error:'INVALID_FT_VIEW' });
     }
-    // Вкладки взаимоисключающие. Основание — наличие привязанных ZLZK
-    // либо явно отмеченный источник LZK (для старых записей).
+    // «Общая ФТ» включает все счета, в том числе ЛЗК.
+    // «Счета ЛЗК» — отдельная выборка по привязке ZLZK или источнику LZK.
     const lzkInvoiceCondition = `(
       EXISTS (
         SELECT 1
@@ -5950,7 +5950,7 @@ if (isAdmin || isAll) {
       OR EXISTS (SELECT 1 FROM public.ft_lzk_basis fbl WHERE fbl.id_ft = v.id_ft)
       OR EXISTS (SELECT 1 FROM public.ft fo WHERE fo.id_ft = v.id_ft AND COALESCE(fo.source_type, 'MANUAL') = 'LZK')
     )`;
-    where.push(ftView === 'lzk' ? lzkInvoiceCondition : `NOT ${lzkInvoiceCondition}`);
+    if (ftView === 'lzk') where.push(lzkInvoiceCondition);
 
     const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
 
