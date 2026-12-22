@@ -21939,10 +21939,28 @@ const hrSqlShift=(d,n)=>{const x=new Date(d+'T12:00:00Z');x.setUTCDate(x.getUTCD
 const hrSqlDays=m=>new Date(Date.UTC(+m.slice(0,4),+m.slice(5),0)).getUTCDate();
 const hrSqlNorm=s=>String(s||'').trim().toLowerCase();
 // Календарь HR: ГПХ — все дни, Производство (ТД) — понедельник–суббота, остальные — понедельник–пятница.
+function hrSapaCompany(value){
+ return String(value||'').trim().toLowerCase().replace(/[«»"“”]/g,'').replace(/^тоо\s+/,'').replace(/\s+/g,' ').trim()==='sapa asphalt';
+}
+function hrSapaSaturdayException(fio){
+ const words=String(fio||'').toLowerCase().replace(/ё/g,'е').match(/\p{L}+/gu)||[];
+ const excluded=new Map([['ногай','вд'],['касенов','ее'],['ситняковский','оа']]);
+ for(const [surname,initials] of excluded){
+  let rest;
+  if(words[0]===surname)rest=words.slice(1);
+  else if(words.at(-1)===surname)rest=words.slice(0,-1);
+  else continue;
+  const actual=rest.length===1&&rest[0].length===2?rest[0]:rest.slice(0,2).map(x=>x[0]).join('');
+  if(actual===initials)return true;
+ }
+ return false;
+}
 function hrSqlIsWorkingDay(t,e,date){
  const day=new Date(date+'T12:00:00Z').getUTCDay();
  const type=hrSqlNorm(e?.td||t?.td_type);
  const group=hrSqlNorm(e?.grp||t?.group_name);
+ // Sapa asphalt: суббота рабочая, кроме трёх сотрудников, независимо от группы/типа договора.
+ if(day===6&&hrSapaCompany(e?.org||t?.legal_entity))return !hrSapaSaturdayException(e?.fio);
  if(type==='гпх')return true;
  return day!==0&&(day!==6||group==='производство');
 }
