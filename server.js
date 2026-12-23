@@ -21944,7 +21944,7 @@ function hrSapaCompany(value){
 }
 function hrSapaSaturdayException(fio){
  const words=String(fio||'').toLowerCase().replace(/ё/g,'е').match(/\p{L}+/gu)||[];
- const excluded=new Map([['ногай','вд'],['касенов','ее'],['ситняковский','оа'],['сулейменов','жм'],['аканов','нб'],['төлеухан','аа']]);
+ const excluded=new Map([['касенов','ее'],['ситняковский','оа'],['сулейменов','жм'],['аканов','нб'],['төлеухан','аа']]);
  for(const [surname,initials] of excluded){
   let rest;
   if(words[0]===surname)rest=words.slice(1);
