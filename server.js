@@ -4308,7 +4308,7 @@ function isMadinaRegistryEntity(value) {
   return MADINA_ENTITIES.has(normalizeRegistryEntity(value));
 }
 const MADINA_REGISTRY_ENTITY_SQL = "COALESCE(NULLIF(trim(f.legal_entity), ''), NULLIF(trim(cur.legal_entity), ''), NULLIF(trim(i.src_d), ''), '')";
-const MADINA_REGISTRY_SCOPE_SQL = "lower(trim(regexp_replace(replace(" + MADINA_REGISTRY_ENTITY_SQL + ", chr(160), ' '), '[[:space:]]+', ' ', 'g'))) IN ('ozgemusic', 'ип aman')";
+const MADINA_REGISTRY_SCOPE_SQL = "(lower(trim(regexp_replace(replace(" + MADINA_REGISTRY_ENTITY_SQL + ", chr(160), ' '), '[[:space:]]+', ' ', 'g'))) IN ('ozgemusic', 'ип aman') OR lower(trim(replace(COALESCE(i.input_name, ''), chr(160), ' '))) = 'i_madina')";
 
 app.get("/request-list", async (req, res) => {
   try {
@@ -4340,7 +4340,7 @@ app.get("/request-list", async (req, res) => {
     const params = [];
 
     if (isMadina) {
-      // Все реестры двух ЮрЛиц вне зависимости от автора и этапа согласования.
+      // Все реестры двух ЮрЛиц + собственные строки (ВводИмя = i_madina) любого ЮрЛица.
       // Ограничиваем также строки смешанных реестров, а не только их шапки.
       whereSql = "WHERE madina_scope.scoped_count > 0";
     } else if (login === "a_zaitova") {
