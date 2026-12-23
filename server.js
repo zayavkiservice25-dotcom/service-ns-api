@@ -22097,17 +22097,17 @@ else if(['hrSetupSaveApproversV4','hrSetupUpdateApproversV4'].includes(op)){
   if(list.filter(s=>s.role==='Ответственное лицо').length!==(responsible==='h_r'?0:1)||list.filter(s=>s.role==='Отдел кадров').length!==1||list.filter(s=>s.role==='Управляющий директор').length!==1)hrSqlFail('Назначьте согласующих');
   const existing=updating?docs.filter(x=>Number(x.template_id)===t.id):[];
   if(existing.length){
-    // Название и состав можно менять, остальные реквизиты и маршрут остаются прежними.
-    const signerKey=a=>JSON.stringify((a||[]).map(s=>[String(s.role||''),hrSqlNameKey(s.fio||s.short_name)]));
-    if(object!==t.object||String(p.legal_entity||'')!==String(t.legal_entity||'')||String(p.group_name||'')!==String(t.group_name||'')||String(p.td_type||'')!==String(t.td_type||'')||responsible!==hrSqlNorm(t.responsible_login)||signerKey(list)!==signerKey(t.signers))hrSqlFail('В шаблоне с табелями можно менять название и состав сотрудников. Сохраните прежние реквизиты и согласующих.');
+    // HR может менять название, состав, ответственного и согласующих действующего шаблона.
+    // Маршруты уже отправленных документов остаются в hr.timesheets.signers.
+    if(object!==t.object||String(p.legal_entity||'')!==String(t.legal_entity||'')||String(p.group_name||'')!==String(t.group_name||'')||String(p.td_type||'')!==String(t.td_type||''))hrSqlFail('В шаблоне с табелями нельзя менять объект, юрлицо, группу и тип договора.');
   }
   const sameRoster=updating&&names.length===t.people.length&&names.every((item,i)=>{
     const e=t.people[i];
     return typeof item==='string'?(item===e.fio&&t.people.filter(x=>x.fio===item).length===1):['fio','org','grp','td'].every(k=>String(item[k]??'')===String(e[k]??''));
   });
   if(existing.length&&sameRoster){
-    // При переименовании без изменения состава не переписываем месячные снимки и связи сотрудников.
-    await db.query('UPDATE hr.templates SET name=$2,updated_at=now() WHERE id=$1',[t.id,name]);
+    // Без изменения состава не переписываем месячные снимки и связи сотрудников.
+    await db.query('UPDATE hr.templates SET name=$2,responsible_login=$3,signers=$4::jsonb,updated_at=now() WHERE id=$1',[t.id,name,responsible,JSON.stringify(list)]);
     out={ok:true,id:t.id,employee_count:t.people.length,retained_current_count:0,removed_current_count:0,templates:(await hrSqlTemplates(db)).map(pub)};
   }else{
   const nextPeople=[];
@@ -22150,7 +22150,7 @@ else if(['hrSetupSaveApproversV4','hrSetupUpdateApproversV4'].includes(op)){
       await db.query('UPDATE hr.templates SET name=$2,object=$3,legal_entity=$4,group_name=$5,td_type=$6,responsible_login=$7,signers=$8::jsonb,updated_at=now() WHERE id=$1',[id,name,object,p.legal_entity||'',p.group_name||'',p.td_type||'',responsible,JSON.stringify(list)]);
     }
     await db.query('DELETE FROM hr.template_employees WHERE template_id=$1',[id]);
-    await db.query('UPDATE hr.templates SET name=$2,updated_at=now() WHERE id=$1',[id,name]);
+    await db.query('UPDATE hr.templates SET name=$2,responsible_login=$3,signers=$4::jsonb,updated_at=now() WHERE id=$1',[id,name,responsible,JSON.stringify(list)]);
   }else{
     id=(await db.query('INSERT INTO hr.templates(name,object,legal_entity,group_name,td_type,responsible_login,signers,created_by) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8) RETURNING id',[name,object,p.legal_entity||'',p.group_name||'',p.td_type||'',responsible,JSON.stringify(list),l])).rows[0].id;
   }
