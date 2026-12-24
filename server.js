@@ -6094,7 +6094,7 @@ const query = `
 
 
 // Проверка остатка на сервере обязательна даже при обходе интерфейса.
-async function getLzkInvoiceQtyRemaining_(db,ids){
+async function getLzkInvoiceQtyRemaining_(db,ids,includeDetails=false){
   return db.query(`
     WITH used AS (
       SELECT b.id_zlzk, COALESCE(SUM(b.qty),0)::numeric AS invoiced_qty,
@@ -6104,6 +6104,19 @@ async function getLzkInvoiceQtyRemaining_(db,ids){
       GROUP BY b.id_zlzk
     )
     SELECT r.idzlzk AS id_zlzk,r.fact_qty AS approved_qty,
+           CASE WHEN $2::boolean AND lower(trim(COALESCE(r.pto_status,''))) IN ('согласован','согласовано')
+                THEN jsonb_build_object(
+                   'idlzk',r.idlzk,'object_name',r.object_name,
+                   'constructive_name',r.constructive_name,'group_name',r.group_name,
+                   'material_name',r.material_name,'unit',r.unit,'initiator',r.initiator,
+                   'request_date',to_char(r.request_date,'DD.MM.YYYY HH24:MI'),
+                   'pto_status',r.pto_status,'pto_date',to_char(r.pto_date,'DD.MM.YYYY HH24:MI'),
+                   'deadline',to_char(r.deadline,'DD.MM.YYYY'),
+                   'note',concat_ws(E'\n',NULLIF(r.note,''),(SELECT string_agg(
+                      to_char(h.created_at AT TIME ZONE 'Asia/Almaty','DD.MM.YYYY, HH24:MI') || ' · ' || h.author_login || ': ' || h.note,
+                      E'\n' ORDER BY h.id) FROM lzk.request_note_history h WHERE h.idzlzk=r.idzlzk)),
+                   'documents_url',r.documents_url)
+           END AS request_details,
            COALESCE(u.invoiced_qty,0)::numeric AS invoiced_qty,
            COALESCE(u.unknown_invoices,0)::int AS unknown_invoices,
            pp.qty AS previous_qty, COALESCE(pp.amount,0)::numeric AS previous_amount,
@@ -6115,7 +6128,7 @@ async function getLzkInvoiceQtyRemaining_(db,ids){
     LEFT JOIN used u ON u.id_zlzk=r.idzlzk
     LEFT JOIN lzk.previous_payments pp ON pp.idzlzk=r.idzlzk
     WHERE r.idzlzk=ANY($1::text[])
-  `,[ids]);
+  `,[ids,includeDetails]);
 }
 // Счета резервируют количество сразу при создании, даже до оплаты.
 // Проверка выполняется в той же транзакции, что INSERT ft_lzk_basis.
@@ -6205,6 +6218,7 @@ app.post("/save-ft", async (req, res) => {
     let lzkAmountById=new Map();
     const lzkQtyById=new Map();
     const lzkPriceById=new Map();
+    const lzkEnteredAmountById=new Map();
     if(origin==='LZK'){
       if(!Array.isArray(idzlzk_amounts)||idzlzk_amounts.length!==lzkIds.length)return res.status(400).json({success:false,error:'ZLZK_AMOUNTS_REQUIRED'});
       for(const x of idzlzk_amounts){
@@ -6226,6 +6240,13 @@ app.post("/save-ft", async (req, res) => {
           return res.status(400).json({success:false,error:'INVALID_INVOICE_QTY: '+id});
         lzkQtyById.set(id,qtyText);
         lzkPriceById.set(id,price);
+        const entered=String(x?.amount??'').trim().replace(',','.');
+        if(entered){
+          const cents=Math.round(Number(entered)*100);
+          if(!/^\d+(?:\.\d{1,2})?$/.test(entered)||!Number.isSafeInteger(cents)||cents<=0)
+            return res.status(400).json({success:false,error:'INVALID_ZLZK_AMOUNT: '+id});
+          lzkEnteredAmountById.set(id,cents);
+        }
       }
     }
     if ((origin === "LZK" && lzkIds.length === 0) || (origin !== "LZK" && lzkIds.length > 0)) {
@@ -6311,8 +6332,17 @@ app.post("/save-ft", async (req, res) => {
         if(!Number.isFinite(qty)||qty<=0||qty>Number(x.fact_qty)+1e-7)
           throw new Error('Количество счёта должно быть больше нуля и не превышать согласованное по '+x.idzlzk);
         const price=Number(lzkPriceById.get(x.idzlzk));
-        // Сервер, а не браузер, вычисляет сумму.
-        lzkAmountById.set(x.idzlzk,(Math.round(qty*price*100)/100).toFixed(2));
+        // Цена вручную: количество × цена. Сумма вручную: точные тиыны
+        // сохраняются, если цена совпадает с сумма / количество до 5 знаков.
+        // Это исключает расхождение на округлении цены, не отменяя проверку остатка.
+        const calculated=Math.round(qty*price*100);
+        const entered=lzkEnteredAmountById.get(x.idzlzk);
+        if(!Number.isSafeInteger(calculated)||calculated<=0)
+          throw new Error('INVALID_ZLZK_AMOUNT: '+x.idzlzk);
+        const reverseMatches=entered!==undefined&&Number((entered/100/qty).toFixed(5))===price;
+        if(entered!==undefined&&entered!==calculated&&!reverseMatches)
+          throw new Error('ZLZK_AMOUNT_PRICE_MISMATCH: '+x.idzlzk);
+        lzkAmountById.set(x.idzlzk,((reverseMatches?entered:calculated)/100).toFixed(2));
       }
       const expectedCents=lzkIds.reduce((s,id)=>s+Math.round(Number(lzkAmountById.get(id))*100),0);
       if(expectedCents!==Math.round(Number(sum_ft)*100))
@@ -6744,7 +6774,7 @@ app.get('/ft-lzk-balances', async (req,res) => {
     }
     const q = await getLzkBalancesWithPrevious_(pool, ids);
     const quantities=await getSupplierPaymentQuantities_(pool,ids);
-    const invoiceRemaining=await getLzkInvoiceQtyRemaining_(pool,ids);
+    const invoiceRemaining=await getLzkInvoiceQtyRemaining_(pool,ids,true);
     const invoicesById=new Map(invoiceRemaining.rows.map(r=>[r.id_zlzk,r]));
     const qtyById=new Map(quantities.rows.map(r=>[r.id_zlzk,r]));
     res.json({success:true,rows:q.rows.map(r=>({...r,...qtyById.get(r.id_zlzk),...invoicesById.get(r.id_zlzk)})),allocation_mode:'zft_zlzk_with_legacy_ft_basis_fallback'});
