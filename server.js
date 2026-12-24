@@ -22049,6 +22049,48 @@ function hrSqlExtraVisible(t,x,l,logins={}){
   });
 }
 const hrSqlVisible=(t,x,l,logins)=>hrSqlOwner(t,l)||(l==='k_ermek'&&(x.step===3||x.step===4))||hrSqlExtraVisible(t,x,l,logins);
+// Мониторинг заполнения: права только HR, назначенные ответственные и дополнительные согласующие.
+function hrSqlMonitorStartMonth(t,ds,cur){
+ let created='';
+ if(t.created_at){const date=new Date(t.created_at);if(!Number.isNaN(date.getTime())){const v=Object.fromEntries(new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Almaty',year:'numeric',month:'2-digit'}).formatToParts(date).map(x=>[x.type,x.value]));created=v.year+'-'+v.month;}}
+ return [created,...ds.map(d=>d.month_key),cur].filter(x=>/^\d{4}-\d{2}$/.test(x)&&x<=cur).sort()[0]||cur;
+}
+function hrSqlMonitorMonths(t,ds,cur){
+ const start=hrSqlMonitorStartMonth(t,ds,cur),months=[];
+ let m=start;
+ while(m<=cur){months.push(m);const [y,n]=m.split('-').map(Number);m=n===12?String(y+1)+'-01':String(y)+'-'+String(n+1).padStart(2,'0');}
+ return months;
+}
+function hrSqlMonitorDeadline(m){return m+'-'+String(hrSqlDays(m)).padStart(2,'0');}
+async function hrSqlMonitor(db,templates,docs,today,cur,l,logins){
+ const permitted=templates.filter(t=>hrSqlOwner(t,l)||hrSqlExtraVisible(t,{signers:[]},l,logins)||
+   (t.signers||[]).some(s=>s.role==='Ответственное лицо'&&hrSqlNorm(logins?.[hrSqlNameKey(s.fio)]||logins?.[hrSqlNameKey(s.short_name)])===l));
+ const eligible=l==='h_r'||permitted.length>0;
+ const yesterday=hrSqlShift(today,-1),ym=yesterday.slice(0,7),alerts=[];
+ if(!eligible)return {ok:true,eligible:false,today,yesterday,alerts,count:0};
+ const ids=permitted.map(t=>t.id);
+ const filled=new Set((ids.length?(await db.query(`SELECT ts.template_id,td.employee_id FROM hr.timesheet_days td
+  JOIN hr.timesheets ts ON ts.id=td.timesheet_id WHERE td.work_date=$1::date AND ts.template_id=ANY($2::bigint[])`,[yesterday,ids])).rows:[]).map(x=>String(x.template_id)+'|'+String(x.employee_id)));
+ for(const t of permitted){
+  const ds=docs.filter(d=>Number(d.template_id)===t.id);
+  const base={id:t.id,name:t.name,object:t.object,org:t.legal_entity,type:t.td_type,responsible:t.responsible_login};
+  const months=hrSqlMonitorMonths(t,ds,cur);
+  if(months.includes(ym)){
+   const d=ds.find(x=>x.month_key===ym);
+   const missing=hrSqlRoster(t,d,ym).filter(e=>!e.input_locked&&(!e.termination_date||yesterday<=e.termination_date)&&hrSqlIsWorkingDay(t,e,yesterday)&&!filled.has(String(t.id)+'|'+String(e.id))).map(e=>e.fio);
+   if(missing.length)alerts.push({...base,kind:'missing',month:ym,date:yesterday,missing_count:missing.length,employees:missing,status:d?.status||'Черновик'});
+  }
+  for(const m of months){
+   const deadline=hrSqlMonitorDeadline(m);if(today<deadline)continue;
+   const d=ds.find(x=>x.month_key===m),status=d?.status||'Черновик';
+   if(!['Черновик','Возвращено'].includes(status)||!hrSqlRoster(t,d,m).length)continue;
+   alerts.push({...base,kind:today>deadline?'overdue':'due',month:m,date:deadline,status,returned:status==='Возвращено'});
+  }
+ }
+ const order={overdue:0,due:1,missing:2};
+ alerts.sort((a,b)=>order[a.kind]-order[b.kind]||b.date.localeCompare(a.date)||a.name.localeCompare(b.name,'ru'));
+ return {ok:true,eligible,today,yesterday,alerts,count:alerts.length};
+}
 async function hrSqlPending(db){return (await db.query(`SELECT id,template_id,template_name,object,coalesce(requester_login,requested_by) requester_login,to_char(date_from,'YYYY-MM-DD') date_from,to_char(date_to,'YYYY-MM-DD') date_to,reason,status FROM hr.access_requests WHERE status='Новый' ORDER BY id`)).rows;}
 async function hrSqlGrants(db,t,l,m,today){let rows=(await db.query(`SELECT id,to_char(date_from,'YYYY-MM-DD') date_from,to_char(date_to,'YYYY-MM-DD') date_to,to_char(deadline AT TIME ZONE 'Asia/Almaty','DD.MM.YYYY HH24:MI') deadline FROM hr.access_requests WHERE template_id=$1 AND coalesce(requester_login,requested_by)=$2 AND status='Разрешено' AND deadline>=now()`,[t.id,l])).rows;let dates={};for(let i=1;i<=hrSqlDays(m);i++){let d=m+'-'+String(i).padStart(2,'0');if(d<=today&&rows.some(r=>d>=r.date_from&&d<=r.date_to))dates[d]=true;}return {dates,grants:rows};}
 async function hrSqlCells(db,d){if(!d)return [];return (await db.query(`SELECT *,to_char(work_date,'YYYY-MM-DD') AS "day" FROM hr.timesheet_days WHERE timesheet_id=$1`,[d.id])).rows;}
@@ -22199,7 +22241,29 @@ else if(op==='hrInputLoadTemplate'||op==='hrWFInputStateV6'){owner();let locked=
 else if(op==='hrInputSaveAssigned'){owner();writable();let edit=hrSqlEditable(m,today),grants=await hrSqlGrants(db,t,l,m,today),seen=new Set(),changes=[];for(const person of p.people||[]){const matches=hrSqlRoster(t,d,m).filter(x=>x.fio===person.fio);if(matches.length!==1)hrSqlFail('Сотрудник не найден или ФИО неоднозначно');let e=matches[0];if(e.input_locked===true)hrSqlFail('Сотрудник исключён из состава. Его данные закрыты для изменения',403);for(const cell of person.days||[]){let date=hrSqlDate(cell.date),code=String(cell.code||'');if(!date.startsWith(m)||date>today||(l!=='h_r'&&!edit[date]&&!grants.dates[date]))hrSqlFail('Дата закрыта: '+date);let k=e.id+'|'+date;if(seen.has(k))hrSqlFail('Дубли');seen.add(k);let [letter,digit]=hrSqlCode(e.td,code);changes.push({e,date,code,letter,digit});}}if(!changes.length)hrSqlFail('Нет изменений');await hrSqlValidateTerminations(db,t,changes);d=await hrSqlEnsure(db,t,m,l);let old=await hrSqlCells(db,d),inserted=0,updated=0,unchanged=0;for(const c of changes){let prior=old.find(x=>String(x.employee_id)===String(c.e.id)&&x.day===c.date);if(prior?.day_code===c.code){unchanged++;continue;}await db.query(`INSERT INTO hr.timesheet_days(timesheet_id,employee_id,work_date,day_code,hours,letter,digit,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(timesheet_id,employee_id,work_date) DO UPDATE SET day_code=EXCLUDED.day_code,hours=EXCLUDED.hours,letter=EXCLUDED.letter,digit=EXCLUDED.digit,updated_by=EXCLUDED.updated_by,updated_at=now()`,[d.id,c.e.id,c.date,c.code,TSR_getHoursByTypeAndLetter_(c.e.td,c.letter,c.digit),c.letter,c.digit,l]);prior?updated++:inserted++;}out={ok:true,inserted,updated,unchanged,total:changes.length};}
 else if(op==='hrWFSubmitV5'){owner();writable();if(m>cur)hrSqlFail('Будущий месяц');let complete=await hrSqlCompleteness(db,t,m,d);if(l!=='h_r'&&!complete.ok)hrSqlFail('Табель не заполнен полностью: '+complete.missing_count);let list=t.signers||[],r=list.find(s=>s.role==='Ответственное лицо'),h=list.find(s=>s.role==='Отдел кадров'),b=list.find(s=>s.role==='Управляющий директор');let hrOwner=hrSqlNorm(t.responsible_login)==='h_r';if((!hrOwner&&!r)||!h||!b)hrSqlFail('Настройте согласующих');let extras=list.filter(s=>!['Ответственное лицо','Отдел кадров','Управляющий директор'].includes(s.role)),ordered=hrOwner?[h,...extras,b]:[r,h,...extras,b],signers=ordered.map(s=>({fio:s.fio,name:s.short_name,login:s===h?'h_r':refs.logins?.[hrSqlNameKey(s.fio)]||refs.logins?.[hrSqlNameKey(s.short_name)]||'',step:s===r?0:s===h?1:s===b?3:2}));if(signers.some(s=>!s.login)||new Set(signers.map(s=>s.login)).size!==signers.length||signers[0].login!==hrSqlNorm(t.responsible_login)||signers.at(-1).login!=='k_ermek')hrSqlFail('Проверьте ТабельЛогиныСогласующих и ответственного');for(const s of signers)if(!(await db.query('SELECT 1 FROM public.users WHERE is_active IS TRUE AND lower(trim(login))=$1',[s.login])).rowCount)hrSqlFail('Неактивный согласующий: '+s.name);let rev=d?.status==='Возвращено'?Number(d.revision)+1:1;d=await hrSqlEnsure(db,t,m,l);d=(await db.query(`UPDATE hr.timesheets SET status='На согласовании',signers=$2::jsonb,revision=$3,submitted_by=$4,submitted_at=now(),return_reason=NULL WHERE id=$1 RETURNING *`,[d.id,JSON.stringify(signers),rev,l])).rows[0];if(l!==signers[0].login)await hrSqlLog(db,d,{login:l,fio:'Жамангарина Рахат Жигеровна'},'HR отправил','');await hrSqlLog(db,d,signers[0],l===signers[0].login?'Ответственный отправил':'Автосогласование ответственного',l===signers[0].login?'Подтверждение при отправке':'Автоматически при отправке HR; личного согласования не было');out={ok:true};}
 else if(op==='hrWFDecisionV5'){let x=await visible();if(!x.can_act)hrSqlFail('Не ваш этап согласования',403);let s=x.signers.find(s=>s.login===l),comment=String(p.comment||'').trim();if(p.action==='return'){if(!comment)hrSqlFail('Укажите причину возврата');await hrSqlLog(db,d,s,'Возвращено',comment);await db.query("UPDATE hr.timesheets SET status='Возвращено',return_reason=$2,updated_at=now() WHERE id=$1",[d.id,comment]);}else if(p.action==='approve'){await hrSqlLog(db,d,s,s.step===3?'Утверждено':'Согласовано','');if(s.step===3){await db.query("UPDATE hr.timesheets SET status='Утверждено',approved_at=now(),updated_at=now() WHERE id=$1",[d.id]);await hrKedoQueue(db,t,m,d);}else await db.query('UPDATE hr.timesheets SET updated_at=now() WHERE id=$1',[d.id]);}else hrSqlFail('Неверное действие');out={ok:true};}
+// Комментарии привязаны к шаблону и месяцу, включая ещё не сохранённый текущий черновик.
+else if(op==='hrWFDetailV5'&&p.comment_action!==undefined){
+  if(!p.id||!p.month||!t)hrSqlFail('Выберите конкретный табель',404);
+  if(!d&&m!==cur)hrSqlFail('Табель за выбранный месяц не найден',404);
+  await visible(); // Те же права, что у просмотра табеля; редактирование табеля не требуется.
+  if(!['list','add'].includes(p.comment_action))hrSqlFail('Неизвестное действие с комментариями');
+  if(!(await db.query("SELECT to_regclass('hr.timesheet_comments') IS NOT NULL AS present")).rows[0]?.present)hrSqlFail('Сначала выполните SQL-скрипт hr_timesheet_comments.sql',409);
+  if(p.comment_action==='add'){
+    const comment=typeof p.comment==='string'?p.comment.trim():'';
+    if(!comment||comment.length>2000)hrSqlFail('Введите комментарий от 1 до 2000 символов');
+    // Если это виртуальный черновик, сохраняем его, чтобы история комментариев была доступна и в следующих месяцах.
+    if(!d)await hrSqlEnsure(db,t,m,l);
+    await db.query(`INSERT INTO hr.timesheet_comments(template_id,month,author_login,comment)
+      VALUES($1,$2::date,$3,$4)`,[t.id,m+'-01',l,comment]);
+  }
+  const comments=(await db.query(`SELECT id,author_login AS login,comment,
+    to_char(created_at AT TIME ZONE 'Asia/Almaty','DD.MM.YYYY HH24:MI:SS') AS at
+    FROM hr.timesheet_comments WHERE template_id=$1 AND month=$2::date
+    ORDER BY created_at,id`,[t.id,m+'-01'])).rows;
+  out={ok:true,comments};
+}
 else if(op==='hrWFResolveV5'||op==='hrWFDetailV5'){if(!t){let matches=templates.filter(x=>x.object===p.object&&x.legal_entity===p.org&&x.group_name===p.group&&x.td_type===p.type);if(matches.length===1){t=matches[0];d=docs.find(x=>Number(x.template_id)===t.id&&x.month_key===m);}}out={ok:true,document:await visible()};}
+else if(op==='hrWFQueueV5'&&p.monitor===true){out=await hrSqlMonitor(db,templates,docs,today,cur,l,refs.logins);}
 else if(op==='hrWFQueueV5'||op==='getTimeSheetInitData'){let documents=[];for(const t of templates){let ds=docs.filter(d=>Number(d.template_id)===t.id);if(!ds.some(d=>d.month_key===cur))ds.push({month_key:cur,status:'Черновик'});for(const d of ds){let x=await hrSqlDoc(db,t,d.month_key,d.id?d:null,l);if(hrSqlVisible(t,x,l,refs.logins))documents.push(x);}}documents.sort((a,b)=>b.month.localeCompare(a.month)||a.name.localeCompare(b.name,'ru'));if(op==='hrWFQueueV5')out={ok:true,documents,count:documents.filter(x=>x.can_act).length};else{let rows=documents.map(x=>({object:x.object,month:x.month,org:x.org,group:x.group,type:x.type}));let values=k=>[...new Set(rows.map(x=>x[k]).filter(Boolean))].sort();out={rows,objects:values('object'),months:values('month'),orgs:values('org'),groups:values('group'),types:values('type')};}}
 else if(op==='getTimeSheetData'){if(!p.id&&!p.template_id){let matches=templates.filter(x=>x.object===p.object&&x.legal_entity===p.org&&x.group_name===p.group&&x.td_type===p.type);if(matches.length!==1)hrSqlFail('Выберите конкретный табель');t=matches[0];d=docs.find(x=>Number(x.template_id)===t.id&&x.month_key===m);}await visible();out=await hrSqlReport(db,t,m,d);}
 else if(op==='hrAccessRequestCreate'){owner();if(responsibleBlocked)hrSqlFail('Заполнение этого табеля заблокировано отделом кадров',403);if(hrSqlNorm(t.responsible_login)!==l)hrSqlFail('Только ответственный');let from=hrSqlDate(p.date_from),to=hrSqlDate(p.date_to),reason=String(p.reason||'').trim();if(from>to||to>today||from.slice(0,7)!==to.slice(0,7)||!reason)hrSqlFail('Проверьте даты и причину');let id=(await db.query(`INSERT INTO hr.access_requests(template_id,month,template_name,object,requested_by,requester_login,date_from,date_to,reason,status) VALUES($1,$2,$3,$4,$5,$5,$6,$7,$8,'Новый') RETURNING id`,[t.id,from.slice(0,7)+'-01',t.name,t.object,l,from,to,reason])).rows[0].id;out={ok:true,id};}
