@@ -4299,17 +4299,6 @@ async function resetExpiredZhasulanRequests() {
   }
 }
 
-// Мадина: доступ по ЮрЛицу ФТ, источник — резерв только при отсутствии ЮрЛица.
-const MADINA_ENTITIES = new Set(["ozgemusic", "ип aman"]);
-function normalizeRegistryEntity(value) {
-  return String(value || "").replace(/\s+/g, " ").trim().toLowerCase();
-}
-function isMadinaRegistryEntity(value) {
-  return MADINA_ENTITIES.has(normalizeRegistryEntity(value));
-}
-const MADINA_REGISTRY_ENTITY_SQL = "COALESCE(NULLIF(trim(f.legal_entity), ''), NULLIF(trim(cur.legal_entity), ''), NULLIF(trim(i.src_d), ''), '')";
-const MADINA_REGISTRY_SCOPE_SQL = "(lower(trim(regexp_replace(replace(" + MADINA_REGISTRY_ENTITY_SQL + ", chr(160), ' '), '[[:space:]]+', ' ', 'g'))) IN ('ozgemusic', 'ип aman') OR lower(trim(replace(COALESCE(i.input_name, ''), chr(160), ' '))) = 'i_madina')";
-
 app.get("/request-list", async (req, res) => {
   try {
     // Автоматическое удаление/сброс строк Реестра отключено.
@@ -4332,18 +4321,10 @@ app.get("/request-list", async (req, res) => {
       });
     }
 
-    const isMadina = login === "i_madina";
-    if (isMadina && !(await getAuthenticatedFtUserOrLogin(req, login))) {
-      return res.status(401).json({success:false, error:"Войдите заново в Service NS"});
-    }
     let whereSql = "";
     const params = [];
 
-    if (isMadina) {
-      // Все реестры двух ЮрЛиц + собственные строки (ВводИмя = i_madina) любого ЮрЛица.
-      // Ограничиваем также строки смешанных реестров, а не только их шапки.
-      whereSql = "WHERE madina_scope.scoped_count > 0";
-    } else if (login === "a_zaitova") {
+    if (login === "a_zaitova") {
       // Просмотр всех ЮрЛиц. Ограничения согласования остаются в обработчике действий.
       whereSql = "";
 
@@ -4419,7 +4400,8 @@ app.get("/request-list", async (req, res) => {
         request_no,
         request_date,
         created_by,
-        ${isMadina ? "madina_scope.scoped_total AS total_amount, madina_scope.scoped_count AS items_count" : "total_amount, items_count"},
+        total_amount,
+        items_count,
         created_at,
 
         acc_zhasulan_name,
@@ -4454,15 +4436,6 @@ app.get("/request-list", async (req, res) => {
         approve_ermek_comment
 
       FROM public.request_head
-      ${isMadina ? `JOIN LATERAL (
-        SELECT COUNT(*)::int AS scoped_count, COALESCE(SUM(COALESCE(cur.to_pay, i.to_pay)), 0) AS scoped_total
-        FROM public.request_items i
-        LEFT JOIN public.ft f ON f.id_ft = i.id_ft
-        LEFT JOIN public.ft_zvk_current_v2 cur ON cur.zvk_row_id = i.zvk_row_id
-        WHERE i.request_id = request_head.id
-          AND ${MADINA_REGISTRY_SCOPE_SQL}
-          AND lower(trim(COALESCE(cur.registry_flag, ''))) <> 'обнуление'
-      ) madina_scope ON TRUE` : ""}
       ${whereSql}
       ORDER BY id DESC
     `, params);
@@ -4509,7 +4482,11 @@ app.get("/request-list", async (req, res) => {
         i.id_zvk,
         i.object,
 
-        ${isMadina ? MADINA_REGISTRY_ENTITY_SQL : "COALESCE(NULLIF(trim(cur.legal_entity), ''), NULLIF(trim(i.src_d), ''), '')"} AS legal_entity,
+        COALESCE(
+          NULLIF(trim(cur.legal_entity), ''),
+          NULLIF(trim(i.src_d), ''),
+          ''
+        ) AS legal_entity,
 
         i.input_name,
         i.contractor,
@@ -4597,9 +4574,7 @@ app.get("/request-list", async (req, res) => {
       LEFT JOIN public.ft_zvk_current_v2 cur
         ON cur.zvk_row_id = i.zvk_row_id
 
-      ${isMadina ? "LEFT JOIN public.ft f ON f.id_ft = i.id_ft" : ""}
       WHERE i.request_id = ANY($1::bigint[])
-        ${isMadina ? "AND " + MADINA_REGISTRY_SCOPE_SQL : ""}
         AND lower(
           trim(
             COALESCE(cur.registry_flag, '')
@@ -7820,11 +7795,6 @@ app.post("/request-print-mark", async (req, res) => {
 app.get("/request-card", async (req, res) => {
   try {
     const id = Number(req.query.id);
-    const login = String(req.query.login || "").trim().toLowerCase();
-    const isMadina = login === "i_madina";
-    if (isMadina && !(await getAuthenticatedFtUserOrLogin(req, login))) {
-      return res.status(401).json({success:false, error:"Войдите заново в Service NS"});
-    }
 
     if (!id) {
       return res.status(400).json({
@@ -7887,7 +7857,7 @@ app.get("/request-card", async (req, res) => {
         i.id_ft,
         i.id_zvk,
         i.object,
-        ${isMadina ? MADINA_REGISTRY_ENTITY_SQL : "COALESCE(NULLIF(trim(cur.legal_entity), ''), NULLIF(trim(i.src_d), ''), '')"} AS legal_entity,
+        COALESCE(NULLIF(trim(cur.legal_entity), ''), NULLIF(trim(i.src_d), ''), '') AS legal_entity,
         i.input_name,
         i.contractor,
         i.pay_purpose,
@@ -7924,15 +7894,10 @@ app.get("/request-card", async (req, res) => {
       FROM public.request_items i
       LEFT JOIN public.ft_zvk_current_v2 cur
         ON cur.zvk_row_id = i.zvk_row_id
-      ${isMadina ? "LEFT JOIN public.ft f ON f.id_ft = i.id_ft" : ""}
       WHERE i.request_id = $1
-        ${isMadina ? "AND " + MADINA_REGISTRY_SCOPE_SQL + " AND lower(trim(COALESCE(cur.registry_flag, ''))) <> 'обнуление'" : ""}
       ORDER BY i.id ASC
     `, [id]);
 
-    if (isMadina && !itemsRes.rowCount) {
-      return res.status(404).json({success:false, error:"Реестр не найден"});
-    }
     const itemsWithRoute = [];
 
     for (const item of itemsRes.rows) {
@@ -7944,11 +7909,7 @@ app.get("/request-card", async (req, res) => {
 
     return res.json({
       success: true,
-      head: isMadina ? {
-        ...headRes.rows[0],
-        items_count: itemsWithRoute.length,
-        total_amount: itemsWithRoute.reduce((sum, item) => sum + Number(item.to_pay || 0), 0)
-      } : headRes.rows[0],
+      head: headRes.rows[0],
       items: itemsWithRoute
     });
 
@@ -8941,15 +8902,7 @@ app.post("/request-items-paid-bulk", async (req, res) => {
       return res.status(400).json({ success:false, error:"is_paid must be Да or Нет" });
     }
 
-    if (loginNorm === "i_madina") {
-      if (!(await getAuthenticatedFtUserOrLogin(req, loginNorm, client))) {
-        return res.status(401).json({success:false, error:"Войдите заново в Service NS"});
-      }
-      if (paidValue !== "Да") {
-        return res.status(403).json({success:false, error:"Мадина может ставить только Оплачено = Да"});
-      }
-    }
-    const canPay = ["k_arailym", "s_zhasulan", "i_madina", "b_erkin", "a_zaitova", "admin"].includes(loginNorm);
+    const canPay = ["k_arailym", "s_zhasulan", "b_erkin", "a_zaitova", "admin"].includes(loginNorm);
     if (!canPay) return res.status(403).json({ success:false, error:"Нет прав ставить Оплачено" });
 
     await client.query("BEGIN");
@@ -8979,13 +8932,11 @@ app.post("/request-items-paid-bulk", async (req, res) => {
     const forbidden = divisionCheck.rows.filter(row => {
       const legalEntity = String(row.legal_entity || "").replace(/\s+/g, " ").trim();
       if (loginNorm === "s_zhasulan") return !ZHASULAN_DIVISIONS.has(legalEntity);
-      if (loginNorm === "i_madina") return !isMadinaRegistryEntity(legalEntity);
       if (loginNorm === "k_arailym") return false; // Арай видит и обрабатывает все дивизионы
       return false;
     });
 
     if (forbidden.length) {
-      await client.query("ROLLBACK");
       const divisions = [...new Set(forbidden.map(row => String(row.legal_entity || "").trim() || "Без дивизиона"))];
       return res.status(403).json({
         success:false,
@@ -9025,10 +8976,10 @@ app.post("/request-items-paid-bulk", async (req, res) => {
 
     if (loginNorm === "k_arailym") {
       const delegatedRows = divisionCheck.rows.filter(row =>
-        (DELEGATED_DIVISIONS.has(String(row.legal_entity || "").replace(/\s+/g, " ").trim()) || isMadinaRegistryEntity(row.legal_entity))
+        DELEGATED_DIVISIONS.has(String(row.legal_entity || "").replace(/\s+/g, " ").trim())
       );
       const ownRows = divisionCheck.rows.filter(row =>
-        !DELEGATED_DIVISIONS.has(String(row.legal_entity || "").replace(/\s+/g, " ").trim()) && !isMadinaRegistryEntity(row.legal_entity)
+        !DELEGATED_DIVISIONS.has(String(row.legal_entity || "").replace(/\s+/g, " ").trim())
       );
 
       // Отметка Арай сохраняется только в request_items — обычную FT не меняет.
@@ -21987,7 +21938,7 @@ const hrSqlDate=d=>{d=String(d||'');if(!/^\d{4}-\d{2}-\d{2}$/.test(d)||!Number.i
 const hrSqlShift=(d,n)=>{const x=new Date(d+'T12:00:00Z');x.setUTCDate(x.getUTCDate()+n);return x.toISOString().slice(0,10)};
 const hrSqlDays=m=>new Date(Date.UTC(+m.slice(0,4),+m.slice(5),0)).getUTCDate();
 const hrSqlNorm=s=>String(s||'').trim().toLowerCase();
-// Календарь HR: ГПХ — все дни, Производство (ТД) — понедельник–суббота, остальные — понедельник–пятница.
+// Календарь обязательных отметок HR. Все дни доступны для ввода, включая выходные; незаполненные выходные по графику не блокируют отправку.
 function hrSapaCompany(value){
  return String(value||'').trim().toLowerCase().replace(/[«»"“”]/g,'').replace(/^тоо\s+/,'').replace(/\s+/g,' ').trim()==='sapa asphalt';
 }
@@ -22008,7 +21959,7 @@ function hrSqlIsWorkingDay(t,e,date){
  const day=new Date(date+'T12:00:00Z').getUTCDay();
  const type=hrSqlNorm(e?.td||t?.td_type);
  const group=hrSqlNorm(e?.grp||t?.group_name);
- // Sapa asphalt: суббота рабочая, кроме трёх сотрудников, независимо от группы/типа договора.
+ // Sapa asphalt: суббота обязательна по графику, кроме указанных сотрудников; ввод возможен у всех.
  if(day===6&&hrSapaCompany(e?.org||t?.legal_entity))return !hrSapaSaturdayException(e?.fio);
  if(type==='гпх')return true;
  return day!==0&&(day!==6||group==='производство');
@@ -22088,14 +22039,14 @@ const hrSqlVisible=(t,x,l,logins)=>hrSqlOwner(t,l)||(l==='k_ermek'&&(x.step===3|
 async function hrSqlPending(db){return (await db.query(`SELECT id,template_id,template_name,object,coalesce(requester_login,requested_by) requester_login,to_char(date_from,'YYYY-MM-DD') date_from,to_char(date_to,'YYYY-MM-DD') date_to,reason,status FROM hr.access_requests WHERE status='Новый' ORDER BY id`)).rows;}
 async function hrSqlGrants(db,t,l,m,today){let rows=(await db.query(`SELECT id,to_char(date_from,'YYYY-MM-DD') date_from,to_char(date_to,'YYYY-MM-DD') date_to,to_char(deadline AT TIME ZONE 'Asia/Almaty','DD.MM.YYYY HH24:MI') deadline FROM hr.access_requests WHERE template_id=$1 AND coalesce(requester_login,requested_by)=$2 AND status='Разрешено' AND deadline>=now()`,[t.id,l])).rows;let dates={};for(let i=1;i<=hrSqlDays(m);i++){let d=m+'-'+String(i).padStart(2,'0');if(d<=today&&rows.some(r=>d>=r.date_from&&d<=r.date_to))dates[d]=true;}return {dates,grants:rows};}
 async function hrSqlCells(db,d){if(!d)return [];return (await db.query(`SELECT *,to_char(work_date,'YYYY-MM-DD') AS "day" FROM hr.timesheet_days WHERE timesheet_id=$1`,[d.id])).rows;}
-async function hrSqlCompleteness(db,t,m,d){let cells=await hrSqlCells(db,d),set=new Set(cells.map(x=>x.employee_id+'|'+x.day)),missing=[],total=0;for(const e of hrSqlRoster(t,d,m))for(let i=1;i<=hrSqlDays(m);i++){let date=m+'-'+String(i).padStart(2,'0');if(!hrSqlIsWorkingDay(t,e,date)||(e.termination_date&&date>e.termination_date))continue;const filled=set.has(e.id+'|'+date);if(e.input_locked===true&&!filled)continue;total++;if(!filled)missing.push(e.fio+' — '+date);}return {ok:!missing.length&&total>0,total,filled:total-missing.length,missing_count:missing.length,duplicate_count:0,examples:missing.slice(0,12),duplicate_examples:[]};}
+async function hrSqlCompleteness(db,t,m,d){let cells=await hrSqlCells(db,d),set=new Set(cells.map(x=>x.employee_id+'|'+x.day)),missing=[],total=0;for(const e of hrSqlRoster(t,d,m))for(let i=1;i<=hrSqlDays(m);i++){let date=m+'-'+String(i).padStart(2,'0');if(e.termination_date&&date>e.termination_date)continue;const filled=set.has(e.id+'|'+date);if((!hrSqlIsWorkingDay(t,e,date)||e.input_locked===true)&&!filled)continue;total++;if(!filled)missing.push(e.fio+' — '+date);}return {ok:!missing.length&&total>0,total,filled:total-missing.length,missing_count:missing.length,duplicate_count:0,examples:missing.slice(0,12),duplicate_examples:[]};}
 async function hrSqlEnsure(db,t,m,l){return (await db.query(`INSERT INTO hr.timesheets(template_id,month,created_by,status) VALUES($1,$2::date,$3,'Черновик') ON CONFLICT(template_id,month) DO UPDATE SET updated_at=now() RETURNING *`,[t.id,m+'-01',l])).rows[0];}
 // Restored legacy timesheet calculation rules (08.12.2026).
 function TSR_getHoursByTypeAndLetter_(typeValue, letterValue, digitValue) {
   const type = String(typeValue || '').trim().toUpperCase();
   const letter = String(letterValue || '').trim().toUpperCase();
   if (type === 'ГПХ') return letter === 'Я' ? (Number(digitValue) || 0) : 0;
-  const map = {'2':2,'4':4,'5':5,'7':7,'8':8,'Н':0,'Б':0,'ПУСТО':0,'А':0,'О':0,'БС':0,'Р':0,'В':0,'К':8,'П':0,'У':0,'ВК':0,'ПК':0,'РВ*1,5':12,'РП*1,5':12,'РВК*1,5':12,'РПК*1,5':12};
+  const map = {'2':2,'4':4,'5':5,'7':7,'8':8,'Н':0,'Б':0,'ПУСТО':0,'А':0,'О':0,'БС':0,'Р':0,'В':0,'К':8,'П':0,'У':0,'УО':0,'ВК':0,'ПК':0,'РВ*1,5':12,'РП*1,5':12,'РВК*1,5':12,'РПК*1,5':12};
   return Object.prototype.hasOwnProperty.call(map,letter) ? map[letter] : 0;
 }
 function TSR_getDisplayByTypeAndLetter_(typeValue, letterValue, digitValue) {
@@ -22109,9 +22060,9 @@ function TSR_getDisplayByTypeAndLetter_(typeValue, letterValue, digitValue) {
     return Object.prototype.hasOwnProperty.call(map,letter) ? map[letter] : '';
   }
   if (letter === 'ПУСТО') return 'Пусто';
-  return ['2','4','5','7','8','Н','Б','А','О','БС','Р','В','К','П','У','ВК','ПК','РВ*1,5','РП*1,5','РВК*1,5','РПК*1,5'].includes(letter) ? letter : '';
+  return ['2','4','5','7','8','Н','Б','А','О','БС','Р','В','К','П','У','УО','ВК','ПК','РВ*1,5','РП*1,5','РВК*1,5','РПК*1,5'].includes(letter) ? letter : '';
 }
-function hrSqlCode(td,c){const g=td==='ГПХ';const allowed=g?['2','4','10','11','РД','Пусто','В','П']:['Н','Б','Пусто','А','О','БС','Р','В','2','4','5','7','8','К','П','У','ВК','ПК','РВ*1,5','РП*1,5','РВК*1,5','РПК*1,5'];if(!allowed.includes(c))hrSqlFail('Недопустимый код: '+c);return g&&['2','4','10','11'].includes(c)?['Я',c]:[c,c];}
+function hrSqlCode(td,c){const g=td==='ГПХ';const allowed=g?['2','4','10','11','РД','Пусто','В','П']:['Н','Б','У','А','О','БС','Р','В','2','4','5','7','8','К','П','УО','ВК','ПК','РВ*1,5','РП*1,5','РВК*1,5','РПК*1,5'];if(!allowed.includes(c))hrSqlFail('Недопустимый код: '+c);return g&&['2','4','10','11'].includes(c)?['Я',c]:[c,c];}
 async function hrSqlReport(db,t,m,d){let cells=await hrSqlCells(db,d),pay=d?(await db.query('SELECT * FROM hr.timesheet_payments WHERE timesheet_id=$1',[d.id])).rows:[];let rows=hrSqlRoster(t,d,m).map(e=>{let p=pay.find(x=>String(x.employee_id)===String(e.id))||{},r={fio:e.fio,input_locked:e.input_locked===true,termination_date:e.termination_date||null,position:e.position||'',org:e.org,group:e.grp,type:e.td,object:t.object,month:m,days:{},totalDays:0,totalHours:0,totalDays1:0,totalDays2:0,totalHours1:0,totalHours2:0,payDog:Number(p.pay_dog)||0,reward:Number(p.reward)||0,payout:Number(p.payout)||0,komandDays:0,vacationDays:0,unpaidDays:0,sickDays:0,progulDays:0};for(const c of cells.filter(x=>String(x.employee_id)===String(e.id))){let n=+c.day.slice(-2),letter=c.letter||c.day_code,digit=c.digit||c.day_code,h=TSR_getHoursByTypeAndLetter_(e.td,letter,digit),worked=e.td==='ГПХ'?letter==='Я'&&h>0:['2','4','5','7','8','К','РВ*1,5','РП*1,5','РВК*1,5','РПК*1,5'].includes(letter),half=n<=15?1:2;r.days[n]={letter,digit,type:e.td,code:c.day_code,display:TSR_getDisplayByTypeAndLetter_(e.td,letter,digit)};r.totalHours+=h;r['totalHours'+half]+=h;if(worked){r.totalDays++;r['totalDays'+half]++;}let stat={К:'komandDays',О:'vacationDays',БС:'unpaidDays',Б:'sickDays',П:'progulDays'}[letter];if(stat&&e.td==='ТД')r[stat]++;}return r;});return {rows,monthLabel:m,daysInMonth:hrSqlDays(m),object:t.object,org:t.legal_entity,group:t.group_name,type:t.td_type};}
 async function hrSqlLog(db,d,s,action,comment){await db.query('INSERT INTO hr.approval_history(timesheet_id,revision,stage,login,fio,action,comment) VALUES($1,$2,$3,$4,$5,$6,$7)',[d.id,d.revision,String(s.step??''),s.login,s.fio,action,comment||'']);}
 app.post('/hr/timesheet/v2',async(req,res)=>{let db;try{const key=process.env.HR_API_KEY||'',got=String(req.get('X-HR-API-KEY')||'');if(key.length<24||Buffer.byteLength(got)!==Buffer.byteLength(key)||!crypto.timingSafeEqual(Buffer.from(key),Buffer.from(got)))hrSqlFail('Нет доступа',403);db=await pool.connect();const u=await getAuthenticatedFtUser(req,db);if(!u)hrSqlFail('Войдите заново',401);let l=hrSqlNorm(u.login),{op,p={},refs={}}=req.body||{};if(p.login&&hrSqlNorm(p.login)!==l)hrSqlFail('Другой пользователь',403);if(op==='verifyRefs'){if(['hrSetupInitApproversV4','hrSetupSaveApproversV4','hrSetupUpdateApproversV4'].includes(p.target)&&l!=='h_r')hrSqlFail('Только HR',403);if(p.target==='hrWFSubmitV5'&&l!=='h_r'&&!(await db.query('SELECT 1 FROM hr.templates WHERE id=$1 AND active IS TRUE AND lower(trim(responsible_login))=$2',[Number(p.id)||0,l])).rowCount)hrSqlFail('Нет доступа',403);return res.json({ok:true});}await db.query('BEGIN');await db.query('SELECT pg_advisory_xact_lock(872609)');let templates=await hrSqlTemplates(db),docs=await hrSqlDocs(db),today=hrSqlToday(),cur=today.slice(0,7),t=templates.find(x=>x.id===Number(p.id||p.template_id)),m=p.month?hrSqlMonth(p.month):cur,d=t&&docs.find(x=>Number(x.template_id)===t.id&&x.month_key===m),out;
@@ -22232,7 +22183,7 @@ else if(op==='hrSetupDelete'){
 }
 else if(op==='hrInputAssignedInit'){out={ok:true,templates:templates.filter(x=>hrSqlOwner(x,l)).map(pub)};}
 else if(op==='hrInputLoadTemplate'||op==='hrWFInputStateV6'){owner();let locked=!!d&&!['Черновик','Возвращено'].includes(d.status),complete=await hrSqlCompleteness(db,t,m,d);if(op==='hrWFInputStateV6')out={ok:true,status:d?.status||'Черновик',submitted:locked,input_blocked:responsibleBlocked,can_submit:!responsibleBlocked&&!locked&&(l==='h_r'||complete.ok),completeness:complete};else{let saved={},people=hrSqlRoster(t,d,m);for(const c of await hrSqlCells(db,d)){let e=people.find(e=>String(e.id)===String(c.employee_id));if(e)(saved[e.fio]??={})[c.day]=c.day_code;}let grants=await hrSqlGrants(db,t,l,m,today);out={ok:true,template:{...pub(t),employee_count:people.length,employees:people,employee_names:people.map(e=>e.fio),saved_codes:saved},today,editable_dates:hrSqlEditable(m,today),special_access:grants.dates,special_access_grants:grants.grants,input_blocked:responsibleBlocked,workflow_locked:locked,workflow_status:d?.status||'Черновик'};}}
-else if(op==='hrInputSaveAssigned'){owner();writable();let edit=hrSqlEditable(m,today),grants=await hrSqlGrants(db,t,l,m,today),seen=new Set(),changes=[];for(const person of p.people||[]){const matches=hrSqlRoster(t,d,m).filter(x=>x.fio===person.fio);if(matches.length!==1)hrSqlFail('Сотрудник не найден или ФИО неоднозначно');let e=matches[0];if(e.input_locked===true)hrSqlFail('Сотрудник исключён из состава. Его данные закрыты для изменения',403);for(const cell of person.days||[]){let date=hrSqlDate(cell.date),code=String(cell.code||'');if(!date.startsWith(m)||date>today||!hrSqlIsWorkingDay(t,e,date)||(l!=='h_r'&&!edit[date]&&!grants.dates[date]))hrSqlFail('Дата закрыта: '+date);let k=e.id+'|'+date;if(seen.has(k))hrSqlFail('Дубли');seen.add(k);let [letter,digit]=hrSqlCode(e.td,code);changes.push({e,date,code,letter,digit});}}if(!changes.length)hrSqlFail('Нет изменений');await hrSqlValidateTerminations(db,t,changes);d=await hrSqlEnsure(db,t,m,l);let old=await hrSqlCells(db,d),inserted=0,updated=0,unchanged=0;for(const c of changes){let prior=old.find(x=>String(x.employee_id)===String(c.e.id)&&x.day===c.date);if(prior?.day_code===c.code){unchanged++;continue;}await db.query(`INSERT INTO hr.timesheet_days(timesheet_id,employee_id,work_date,day_code,hours,letter,digit,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(timesheet_id,employee_id,work_date) DO UPDATE SET day_code=EXCLUDED.day_code,hours=EXCLUDED.hours,letter=EXCLUDED.letter,digit=EXCLUDED.digit,updated_by=EXCLUDED.updated_by,updated_at=now()`,[d.id,c.e.id,c.date,c.code,TSR_getHoursByTypeAndLetter_(c.e.td,c.letter,c.digit),c.letter,c.digit,l]);prior?updated++:inserted++;}out={ok:true,inserted,updated,unchanged,total:changes.length};}
+else if(op==='hrInputSaveAssigned'){owner();writable();let edit=hrSqlEditable(m,today),grants=await hrSqlGrants(db,t,l,m,today),seen=new Set(),changes=[];for(const person of p.people||[]){const matches=hrSqlRoster(t,d,m).filter(x=>x.fio===person.fio);if(matches.length!==1)hrSqlFail('Сотрудник не найден или ФИО неоднозначно');let e=matches[0];if(e.input_locked===true)hrSqlFail('Сотрудник исключён из состава. Его данные закрыты для изменения',403);for(const cell of person.days||[]){let date=hrSqlDate(cell.date),code=String(cell.code||'');if(!date.startsWith(m)||date>today||(l!=='h_r'&&!edit[date]&&!grants.dates[date]))hrSqlFail('Дата закрыта: '+date);let k=e.id+'|'+date;if(seen.has(k))hrSqlFail('Дубли');seen.add(k);let [letter,digit]=hrSqlCode(e.td,code);changes.push({e,date,code,letter,digit});}}if(!changes.length)hrSqlFail('Нет изменений');await hrSqlValidateTerminations(db,t,changes);d=await hrSqlEnsure(db,t,m,l);let old=await hrSqlCells(db,d),inserted=0,updated=0,unchanged=0;for(const c of changes){let prior=old.find(x=>String(x.employee_id)===String(c.e.id)&&x.day===c.date);if(prior?.day_code===c.code){unchanged++;continue;}await db.query(`INSERT INTO hr.timesheet_days(timesheet_id,employee_id,work_date,day_code,hours,letter,digit,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(timesheet_id,employee_id,work_date) DO UPDATE SET day_code=EXCLUDED.day_code,hours=EXCLUDED.hours,letter=EXCLUDED.letter,digit=EXCLUDED.digit,updated_by=EXCLUDED.updated_by,updated_at=now()`,[d.id,c.e.id,c.date,c.code,TSR_getHoursByTypeAndLetter_(c.e.td,c.letter,c.digit),c.letter,c.digit,l]);prior?updated++:inserted++;}out={ok:true,inserted,updated,unchanged,total:changes.length};}
 else if(op==='hrWFSubmitV5'){owner();writable();if(m>cur)hrSqlFail('Будущий месяц');let complete=await hrSqlCompleteness(db,t,m,d);if(l!=='h_r'&&!complete.ok)hrSqlFail('Табель не заполнен полностью: '+complete.missing_count);let list=t.signers||[],r=list.find(s=>s.role==='Ответственное лицо'),h=list.find(s=>s.role==='Отдел кадров'),b=list.find(s=>s.role==='Управляющий директор');let hrOwner=hrSqlNorm(t.responsible_login)==='h_r';if((!hrOwner&&!r)||!h||!b)hrSqlFail('Настройте согласующих');let extras=list.filter(s=>!['Ответственное лицо','Отдел кадров','Управляющий директор'].includes(s.role)),ordered=hrOwner?[h,...extras,b]:[r,h,...extras,b],signers=ordered.map(s=>({fio:s.fio,name:s.short_name,login:s===h?'h_r':refs.logins?.[hrSqlNameKey(s.fio)]||refs.logins?.[hrSqlNameKey(s.short_name)]||'',step:s===r?0:s===h?1:s===b?3:2}));if(signers.some(s=>!s.login)||new Set(signers.map(s=>s.login)).size!==signers.length||signers[0].login!==hrSqlNorm(t.responsible_login)||signers.at(-1).login!=='k_ermek')hrSqlFail('Проверьте ТабельЛогиныСогласующих и ответственного');for(const s of signers)if(!(await db.query('SELECT 1 FROM public.users WHERE is_active IS TRUE AND lower(trim(login))=$1',[s.login])).rowCount)hrSqlFail('Неактивный согласующий: '+s.name);let rev=d?.status==='Возвращено'?Number(d.revision)+1:1;d=await hrSqlEnsure(db,t,m,l);d=(await db.query(`UPDATE hr.timesheets SET status='На согласовании',signers=$2::jsonb,revision=$3,submitted_by=$4,submitted_at=now(),return_reason=NULL WHERE id=$1 RETURNING *`,[d.id,JSON.stringify(signers),rev,l])).rows[0];if(l!==signers[0].login)await hrSqlLog(db,d,{login:l,fio:'Жамангарина Рахат Жигеровна'},'HR отправил','');await hrSqlLog(db,d,signers[0],l===signers[0].login?'Ответственный отправил':'Автосогласование ответственного',l===signers[0].login?'Подтверждение при отправке':'Автоматически при отправке HR; личного согласования не было');out={ok:true};}
 else if(op==='hrWFDecisionV5'){let x=await visible();if(!x.can_act)hrSqlFail('Не ваш этап согласования',403);let s=x.signers.find(s=>s.login===l),comment=String(p.comment||'').trim();if(p.action==='return'){if(!comment)hrSqlFail('Укажите причину возврата');await hrSqlLog(db,d,s,'Возвращено',comment);await db.query("UPDATE hr.timesheets SET status='Возвращено',return_reason=$2,updated_at=now() WHERE id=$1",[d.id,comment]);}else if(p.action==='approve'){await hrSqlLog(db,d,s,s.step===3?'Утверждено':'Согласовано','');if(s.step===3){await db.query("UPDATE hr.timesheets SET status='Утверждено',approved_at=now(),updated_at=now() WHERE id=$1",[d.id]);await hrKedoQueue(db,t,m,d);}else await db.query('UPDATE hr.timesheets SET updated_at=now() WHERE id=$1',[d.id]);}else hrSqlFail('Неверное действие');out={ok:true};}
 else if(op==='hrWFResolveV5'||op==='hrWFDetailV5'){if(!t){let matches=templates.filter(x=>x.object===p.object&&x.legal_entity===p.org&&x.group_name===p.group&&x.td_type===p.type);if(matches.length===1){t=matches[0];d=docs.find(x=>Number(x.template_id)===t.id&&x.month_key===m);}}out={ok:true,document:await visible()};}
