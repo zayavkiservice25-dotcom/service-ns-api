@@ -21966,6 +21966,11 @@ function hrSqlIsWorkingDay(t,e,date){
 }
 function hrSqlEditable(m,today){let out={};if(m==='2026-12'&&today.startsWith(m)){for(let d=1;d<=+today.slice(-2);d++)out[m+'-'+String(d).padStart(2,'0')]=true;return out;}for(let i=0;i<3;i++){let d=hrSqlShift(today,-i);if(d.startsWith(m))out[d]=true;}if(+today.slice(-2)<=3){let d=hrSqlShift(today.slice(0,7)+'-01',-1);if(d.startsWith(m))out[d]=true;}return out;}
 async function hrSqlTemplates(db){return (await db.query(`SELECT t.*,coalesce((SELECT jsonb_agg(jsonb_build_object('id',e.id,'fio',e.fio,'org',e.legal_entity,'grp',e.group_name,'td',e.td_type) ORDER BY te.sort_order NULLS LAST,e.fio,e.id) FROM hr.template_employees te JOIN hr.employees e ON e.id=te.employee_id WHERE te.template_id=t.id),'[]'::jsonb) people FROM hr.templates t WHERE active IS TRUE ORDER BY name,id`)).rows.map(t=>({...t,id:Number(t.id),employee_count:t.people.length,approvers:t.signers||[]}));}
+// Для ТД увольнение — У, для ГПХ расторжение — РД.
+function hrSqlTerminationCode(td){
+ const type=hrSqlNorm(td);
+ return type==='тд'?'У':type==='гпх'?'РД':'';
+}
 // Состав конкретного месяца отделён от действующего состава шаблона.
 function hrSqlRoster(t,d,m=d?.month_key){
  const people=Array.isArray(d?.employee_roster)?d.employee_roster:t.people;
@@ -21973,38 +21978,46 @@ function hrSqlRoster(t,d,m=d?.month_key){
  return people.flatMap(person=>{
   const {termination_date:_derivedDate,...e}=person;
   const rd=t.terminationDates?.get(String(e.id));
-  if(!rd||hrSqlNorm(e.td)!=='гпх')return [e];
+  if(!rd||!hrSqlTerminationCode(e.td))return [e];
   if(rd.slice(0,7)<m)return [];
   return [rd.slice(0,7)===m?{...e,termination_date:rd}:e];
  });
 }
-// РД — сохранённая отметка в табеле; дата действует только в рамках этого шаблона.
+// Дата увольнения/расторжения действует только в рамках этого шаблона.
 async function hrSqlLoadTerminations(db,templates){
+ // Старый код У означал учебный отпуск. Без миграции его нельзя считать увольнением.
+ const migrationTable=(await db.query("SELECT to_regclass('hr.timesheet_code_migrations') IS NOT NULL AS present")).rows[0]?.present;
+ if(!migrationTable||!(await db.query("SELECT 1 FROM hr.timesheet_code_migrations WHERE migration_key='td_u_educational_leave_to_uo_v1'")).rowCount)
+   hrSqlFail('Сначала выполните миграцию прежнего кода У в УО (migrate_TD_U_to_UO.sql).',409);
  const byId=new Map(templates.map(t=>[String(t.id),t]));
  const result=await db.query(`SELECT ts.template_id,td.employee_id,to_char(min(td.work_date),'YYYY-MM-DD') AS rd
  FROM hr.timesheet_days td JOIN hr.timesheets ts ON ts.id=td.timesheet_id
- WHERE td.day_code='РД' GROUP BY ts.template_id,td.employee_id`);
+ JOIN hr.employees e ON e.id=td.employee_id
+ WHERE (upper(trim(e.td_type))='ТД' AND td.day_code='У')
+ OR (upper(trim(e.td_type))='ГПХ' AND td.day_code='РД')
+ GROUP BY ts.template_id,td.employee_id`);
  for(const x of result.rows){const t=byId.get(String(x.template_id));if(t)(t.terminationDates??=new Map()).set(String(x.employee_id),x.rd);}
 }
 // Проверяем конечное состояние отметок до записи. Ранее сохранённые дни и начисления не стираем.
 async function hrSqlValidateTerminations(db,t,changes){
- const gph=changes.filter(c=>hrSqlNorm(c.e.td)==='гпх');
- if(!gph.length)return;
- const ids=[...new Set(gph.map(c=>String(c.e.id)))];
+ const affected=changes.filter(c=>hrSqlTerminationCode(c.e.td));
+ if(!affected.length)return;
+ const ids=[...new Set(affected.map(c=>String(c.e.id)))];
  const records=(await db.query(`SELECT td.employee_id,to_char(td.work_date,'YYYY-MM-DD') AS day,td.day_code FROM hr.timesheet_days td
  JOIN hr.timesheets ts ON ts.id=td.timesheet_id WHERE ts.template_id=$1 AND td.employee_id=ANY($2::bigint[])`,[t.id,ids])).rows;
  const byId=new Map(ids.map(id=>[id,new Map()]));
  for(const r of records)byId.get(String(r.employee_id))?.set(r.day,r.day_code);
- for(const c of gph)byId.get(String(c.e.id)).set(c.date,c.code);
+ for(const c of affected)byId.get(String(c.e.id)).set(c.date,c.code);
  for(const [id,days] of byId){
-  const rd=[...days].filter(([,code])=>code==='РД').map(([date])=>date).sort();
-  if(rd.length>1)hrSqlFail('У сотрудника может быть только одна отметка РД.');
+  const employee=affected.find(c=>String(c.e.id)===id).e,marker=hrSqlTerminationCode(employee.td);
+  const rd=[...days].filter(([,code])=>code===marker).map(([date])=>date).sort();
+  if(rd.length>1)hrSqlFail('У сотрудника может быть только одна отметка '+marker+'.');
   if(!rd.length)continue;
-  const termination=rd[0],employee=gph.find(c=>String(c.e.id)===id).e;
-  if([...days].some(([date,code])=>date>termination&&String(code||'').trim()))hrSqlFail(employee.fio+': после РД '+termination+' имеются отметки. Проверьте эти дни; данные не удалены.');
+  const termination=rd[0];
+  if([...days].some(([date,code])=>date>termination&&String(code||'').trim()))hrSqlFail(employee.fio+': после '+marker+' '+termination+' имеются отметки. Проверьте эти дни; данные не удалены.');
   const pay=await db.query(`SELECT 1 FROM hr.timesheet_payments p JOIN hr.timesheets ts ON ts.id=p.timesheet_id
     WHERE ts.template_id=$1 AND p.employee_id=$2 AND ts.month>=($3::date+interval '1 month') LIMIT 1`,[t.id,id,termination.slice(0,7)+'-01']);
-  if(pay.rowCount)hrSqlFail(employee.fio+': после месяца РД имеются записи начислений. Проверьте их перед расторжением.');
+  if(pay.rowCount)hrSqlFail(employee.fio+': после месяца '+marker+' имеются записи начислений. Проверьте их перед сохранением.');
  }
 }
 function hrSqlMergeCurrentRoster(oldPeople,nextPeople,hasData){
