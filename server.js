@@ -3313,28 +3313,31 @@ async function requestNeedsIsmagulov(client, requestId) {
   return false;
 }
 
-async function requestIsServiceNs(client, requestId) {
+// Второй согласующий: Алия для Сервис НС, ИП КСС и OzgeMusic.
+const REGISTRY_ALIA_ENTITY_SQL = "lower(trim(regexp_replace(replace(COALESCE(NULLIF(trim(f.legal_entity), ''), NULLIF(trim(cur.legal_entity), ''), NULLIF(trim(i.src_d), ''), ''), chr(160), ' '), '[[:space:]]+', ' ', 'g')))";
+async function requestUsesZaitova(client, requestId) {
   const result = await client.query(`
     SELECT EXISTS (
       SELECT 1
       FROM public.request_items i
-      LEFT JOIN public.ft_zvk_current_v2 cur
-        ON cur.zvk_row_id = i.zvk_row_id
+      LEFT JOIN public.ft f ON f.id_ft = i.id_ft
+      LEFT JOIN public.ft_zvk_current_v2 cur ON cur.zvk_row_id = i.zvk_row_id
       WHERE i.request_id = $1
-        AND lower(trim(
-          COALESCE(
-            NULLIF(cur.legal_entity, ''),
-            NULLIF(i.src_d, ''),
-            ''
-          )
-        )) = lower('Сервис НС')
-    ) AS is_service_ns
+        AND (${REGISTRY_ALIA_ENTITY_SQL} IN ('сервис нс', 'ozgemusic')
+          OR ${REGISTRY_ALIA_ENTITY_SQL} ~ '^ип [kк][cс][cс]$')
+    ) AS uses_zaitova
   `, [Number(requestId)]);
-
-  return result.rows[0]?.is_service_ns === true;
+  return result.rows[0]?.uses_zaitova === true;
 }
-
-
+// Не переписываем историю уже выполненных согласований: для существующих
+// заявок используем сохранённый маршрут, а ЮрЛицо — только как резерв.
+function registryUsesSavedZaitova(head, entityDefault) {
+  const z = String(head?.acc_zhasulan_status || '').trim().toLowerCase();
+  const a = String(head?.acc_zaitova_status || '').trim().toLowerCase();
+  if (z === 'не требуется' && a && a !== 'не требуется') return true;
+  if (a === 'не требуется' && z && z !== 'не требуется') return false;
+  return entityDefault;
+}
 
 // Статус попадания в реестр фиксируется сразу при создании.
 // agree_time не устанавливаем: это не дата согласования.
@@ -3566,8 +3569,8 @@ app.post("/create-request", async (req, res) => {
       const count = items.rows.length;
       const needsIsmagulovForNewRequest =
         await requestNeedsIsmagulov(client, request_id);
-      const isServiceNsForNewRequest =
-        await requestIsServiceNs(client, request_id);
+      const usesZaitovaForNewRequest =
+        await requestUsesZaitova(client, request_id);
 
       await client.query(`
         UPDATE public.request_head
@@ -3620,7 +3623,7 @@ acc_zaitova_comment = NULL,
   count,
   request_id,
   needsIsmagulovForNewRequest,
-  isServiceNsForNewRequest
+  usesZaitovaForNewRequest
 ]);
 
 await client.query(`
@@ -3638,7 +3641,7 @@ await client.query(`
 // ✅ Уведомление согласующим, когда заявка попала в "Отправленные заявки"
 const notifyUsers = needsIsmagulovForNewRequest
   ? [ISMAGULOV_LOGIN]
-  : (isServiceNsForNewRequest ? ["a_zaitova"] : ["s_zhasulan"]);
+  : (usesZaitovaForNewRequest ? ["a_zaitova"] : ["s_zhasulan"]);
 
 for (const userLogin of notifyUsers) {
   await client.query(`
@@ -4299,6 +4302,17 @@ async function resetExpiredZhasulanRequests() {
   }
 }
 
+// Мадина: доступ по ЮрЛицу ФТ, источник — резерв только при отсутствии ЮрЛица.
+const MADINA_ENTITIES = new Set(["ozgemusic", "ип aman"]);
+function normalizeRegistryEntity(value) {
+  return String(value || "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+function isMadinaRegistryEntity(value) {
+  return MADINA_ENTITIES.has(normalizeRegistryEntity(value));
+}
+const MADINA_REGISTRY_ENTITY_SQL = "COALESCE(NULLIF(trim(f.legal_entity), ''), NULLIF(trim(cur.legal_entity), ''), NULLIF(trim(i.src_d), ''), '')";
+const MADINA_REGISTRY_SCOPE_SQL = "(lower(trim(regexp_replace(replace(" + MADINA_REGISTRY_ENTITY_SQL + ", chr(160), ' '), '[[:space:]]+', ' ', 'g'))) IN ('ozgemusic', 'ип aman') OR lower(trim(replace(COALESCE(i.input_name, ''), chr(160), ' '))) = 'i_madina')";
+
 app.get("/request-list", async (req, res) => {
   try {
     // Автоматическое удаление/сброс строк Реестра отключено.
@@ -4321,10 +4335,18 @@ app.get("/request-list", async (req, res) => {
       });
     }
 
+    const isMadina = login === "i_madina";
+    if (isMadina && !(await getAuthenticatedFtUserOrLogin(req, login))) {
+      return res.status(401).json({success:false, error:"Войдите заново в Service NS"});
+    }
     let whereSql = "";
     const params = [];
 
-    if (login === "a_zaitova") {
+    if (isMadina) {
+      // Все реестры двух ЮрЛиц + собственные строки (ВводИмя = i_madina) любого ЮрЛица.
+      // Ограничиваем также строки смешанных реестров, а не только их шапки.
+      whereSql = "WHERE madina_scope.scoped_count > 0";
+    } else if (login === "a_zaitova") {
       // Просмотр всех ЮрЛиц. Ограничения согласования остаются в обработчике действий.
       whereSql = "";
 
@@ -4400,8 +4422,7 @@ app.get("/request-list", async (req, res) => {
         request_no,
         request_date,
         created_by,
-        total_amount,
-        items_count,
+        ${isMadina ? "madina_scope.scoped_total AS total_amount, madina_scope.scoped_count AS items_count" : "total_amount, items_count"},
         created_at,
 
         acc_zhasulan_name,
@@ -4436,6 +4457,15 @@ app.get("/request-list", async (req, res) => {
         approve_ermek_comment
 
       FROM public.request_head
+      ${isMadina ? `JOIN LATERAL (
+        SELECT COUNT(*)::int AS scoped_count, COALESCE(SUM(COALESCE(cur.to_pay, i.to_pay)), 0) AS scoped_total
+        FROM public.request_items i
+        LEFT JOIN public.ft f ON f.id_ft = i.id_ft
+        LEFT JOIN public.ft_zvk_current_v2 cur ON cur.zvk_row_id = i.zvk_row_id
+        WHERE i.request_id = request_head.id
+          AND ${MADINA_REGISTRY_SCOPE_SQL}
+          AND lower(trim(COALESCE(cur.registry_flag, ''))) <> 'обнуление'
+      ) madina_scope ON TRUE` : ""}
       ${whereSql}
       ORDER BY id DESC
     `, params);
@@ -4482,11 +4512,7 @@ app.get("/request-list", async (req, res) => {
         i.id_zvk,
         i.object,
 
-        COALESCE(
-          NULLIF(trim(cur.legal_entity), ''),
-          NULLIF(trim(i.src_d), ''),
-          ''
-        ) AS legal_entity,
+        ${isMadina ? MADINA_REGISTRY_ENTITY_SQL : "COALESCE(NULLIF(trim(cur.legal_entity), ''), NULLIF(trim(i.src_d), ''), '')"} AS legal_entity,
 
         i.input_name,
         i.contractor,
@@ -4574,7 +4600,9 @@ app.get("/request-list", async (req, res) => {
       LEFT JOIN public.ft_zvk_current_v2 cur
         ON cur.zvk_row_id = i.zvk_row_id
 
+      ${isMadina ? "LEFT JOIN public.ft f ON f.id_ft = i.id_ft" : ""}
       WHERE i.request_id = ANY($1::bigint[])
+        ${isMadina ? "AND " + MADINA_REGISTRY_SCOPE_SQL : ""}
         AND lower(
           trim(
             COALESCE(cur.registry_flag, '')
@@ -7825,6 +7853,11 @@ app.post("/request-print-mark", async (req, res) => {
 app.get("/request-card", async (req, res) => {
   try {
     const id = Number(req.query.id);
+    const login = String(req.query.login || "").trim().toLowerCase();
+    const isMadina = login === "i_madina";
+    if (isMadina && !(await getAuthenticatedFtUserOrLogin(req, login))) {
+      return res.status(401).json({success:false, error:"Войдите заново в Service NS"});
+    }
 
     if (!id) {
       return res.status(400).json({
@@ -7887,7 +7920,7 @@ app.get("/request-card", async (req, res) => {
         i.id_ft,
         i.id_zvk,
         i.object,
-        COALESCE(NULLIF(trim(cur.legal_entity), ''), NULLIF(trim(i.src_d), ''), '') AS legal_entity,
+        ${isMadina ? MADINA_REGISTRY_ENTITY_SQL : "COALESCE(NULLIF(trim(cur.legal_entity), ''), NULLIF(trim(i.src_d), ''), '')"} AS legal_entity,
         i.input_name,
         i.contractor,
         i.pay_purpose,
@@ -7924,10 +7957,15 @@ app.get("/request-card", async (req, res) => {
       FROM public.request_items i
       LEFT JOIN public.ft_zvk_current_v2 cur
         ON cur.zvk_row_id = i.zvk_row_id
+      ${isMadina ? "LEFT JOIN public.ft f ON f.id_ft = i.id_ft" : ""}
       WHERE i.request_id = $1
+        ${isMadina ? "AND " + MADINA_REGISTRY_SCOPE_SQL + " AND lower(trim(COALESCE(cur.registry_flag, ''))) <> 'обнуление'" : ""}
       ORDER BY i.id ASC
     `, [id]);
 
+    if (isMadina && !itemsRes.rowCount) {
+      return res.status(404).json({success:false, error:"Реестр не найден"});
+    }
     const itemsWithRoute = [];
 
     for (const item of itemsRes.rows) {
@@ -7939,7 +7977,11 @@ app.get("/request-card", async (req, res) => {
 
     return res.json({
       success: true,
-      head: headRes.rows[0],
+      head: isMadina ? {
+        ...headRes.rows[0],
+        items_count: itemsWithRoute.length,
+        total_amount: itemsWithRoute.reduce((sum, item) => sum + Number(item.to_pay || 0), 0)
+      } : headRes.rows[0],
       items: itemsWithRoute
     });
 
@@ -8155,9 +8197,9 @@ z_karlygash: {
       client,
       requestId
     );
-    const isServiceNs = await requestIsServiceNs(
-      client,
-      requestId
+    const usesZaitova = registryUsesSavedZaitova(
+      head,
+      await requestUsesZaitova(client, requestId)
     );
 
     /*
@@ -8215,20 +8257,20 @@ z_karlygash: {
     // Проверка отрицательного остатка при финальном утверждении отключена.
     // Ермек может утвердить заявку независимо от balance_kasenov.
 
-    // Для Сервис НС Жасулан не участвует — после Карлыгаш идёт Алия.
+    // Для заявок с маршрутом Алии Жасулан не участвует — после Карлыгаш идёт Алия.
     // Карлыгаш может участвовать и в Сервис НС, если Статья ДДС требует её согласования.
     if (
-      isServiceNs &&
+      usesZaitova &&
       login === "s_zhasulan"
     ) {
       throw new Error(
-        "Для ЮрЛицо «Сервис НС» после Карлыгаш согласует Заитова Алия"
+        "Для этой заявки согласует Заитова Алия"
       );
     }
 
-    if (login === "a_zaitova" && !isServiceNs) {
+    if (login === "a_zaitova" && !usesZaitova) {
       throw new Error(
-        "Заитова Алия согласует только заявки ЮрЛицо «Сервис НС»"
+        "Заитова Алия не назначена согласующим по этой заявке"
       );
     }
 
@@ -8248,7 +8290,7 @@ z_karlygash: {
     /*
      * Этапность:
      * 1) Карлыгаш — если Статья ДДС требует её согласования.
-     * 2) Затем либо Жасулан (обычные ЮрЛицо), либо Алия (Сервис НС).
+     * 2) Затем либо Жасулан (обычные ЮрЛицо), либо Алия (Сервис НС, ИП КСС, OzgeMusic).
      * 3) Марат.
      *
      * Ермек — исключение:
@@ -8259,7 +8301,7 @@ z_karlygash: {
       !needsIsmagulov ||
       String(head.acc_zhas_status || "").trim() === "Согласовано";
 
-    const secondStageDone = isServiceNs
+    const secondStageDone = usesZaitova
       ? String(head.acc_zaitova_status || "").trim() === "Согласовано"
       : String(head.acc_zhasulan_status || "").trim() === "Согласовано";
 
@@ -8287,7 +8329,7 @@ z_karlygash: {
     // Марат ждёт Карлыгаш (если требуется) и Жасулана/Алию.
     if ((action === "agree" || action === "reject_agree") && login === "k_marat") {
       if (!karlygashDone) throw new Error("Сначала должна согласовать Жаркымбаева Карлыгаш");
-      if (!secondStageDone) throw new Error(isServiceNs
+      if (!secondStageDone) throw new Error(usesZaitova
         ? "Сначала должна согласовать Заитова Алия"
         : "Сначала должен согласовать Сулейменов Жасулан");
     }
@@ -8353,8 +8395,8 @@ z_karlygash: {
     if (
       action === "agree" &&
       (
-        (!isServiceNs && login === "s_zhasulan") ||
-        (isServiceNs && login === "a_zaitova")
+        (!usesZaitova && login === "s_zhasulan") ||
+        (usesZaitova && login === "a_zaitova")
       )
     ) {
       const nextUsers = ["k_marat"];
@@ -8394,7 +8436,7 @@ z_karlygash: {
 
     /*
      * После Карлыгаш заявка передаётся:
-     * - Сервис НС -> Алие;
+     * - Сервис НС / ИП КСС / OzgeMusic -> Алие;
      * - остальные -> Жасулану.
      */
     if (
@@ -8403,7 +8445,7 @@ z_karlygash: {
     ) {
       for (
         const nextLogin of [
-          isServiceNs ? "a_zaitova" : "s_zhasulan"
+          usesZaitova ? "a_zaitova" : "s_zhasulan"
         ]
       ) {
         await client.query(`
@@ -8432,7 +8474,7 @@ z_karlygash: {
         `, [
           nextLogin,
           `Заявка №${head.request_no} согласована Жаркымбаевой Карлыгаш`,
-          `${isServiceNs ? "Заявка передана Заитовой Алие." : "Заявка передана Сулейменову Жасулану."} Сумма: ${Number(head.total_amount || 0).toLocaleString("ru-RU")} ₸`,
+          `${usesZaitova ? "Заявка передана Заитовой Алие." : "Заявка передана Сулейменову Жасулану."} Сумма: ${Number(head.total_amount || 0).toLocaleString("ru-RU")} ₸`,
           requestId
         ]);
       }
@@ -8461,8 +8503,8 @@ z_karlygash: {
     const shouldSetRegistryYes =
       action === "agree" &&
       (
-        (!isServiceNs && login === "s_zhasulan") ||
-        (isServiceNs && login === "a_zaitova")
+        (!usesZaitova && login === "s_zhasulan") ||
+        (usesZaitova && login === "a_zaitova")
       );
 
     // Признак реестра уже проставлен при создании; согласование его не меняет.
@@ -8932,7 +8974,15 @@ app.post("/request-items-paid-bulk", async (req, res) => {
       return res.status(400).json({ success:false, error:"is_paid must be Да or Нет" });
     }
 
-    const canPay = ["k_arailym", "s_zhasulan", "b_erkin", "a_zaitova", "admin"].includes(loginNorm);
+    if (loginNorm === "i_madina") {
+      if (!(await getAuthenticatedFtUserOrLogin(req, loginNorm, client))) {
+        return res.status(401).json({success:false, error:"Войдите заново в Service NS"});
+      }
+      if (paidValue !== "Да") {
+        return res.status(403).json({success:false, error:"Мадина может ставить только Оплачено = Да"});
+      }
+    }
+    const canPay = ["k_arailym", "s_zhasulan", "i_madina", "b_erkin", "a_zaitova", "admin"].includes(loginNorm);
     if (!canPay) return res.status(403).json({ success:false, error:"Нет прав ставить Оплачено" });
 
     await client.query("BEGIN");
@@ -8962,11 +9012,13 @@ app.post("/request-items-paid-bulk", async (req, res) => {
     const forbidden = divisionCheck.rows.filter(row => {
       const legalEntity = String(row.legal_entity || "").replace(/\s+/g, " ").trim();
       if (loginNorm === "s_zhasulan") return !ZHASULAN_DIVISIONS.has(legalEntity);
+      if (loginNorm === "i_madina") return !isMadinaRegistryEntity(legalEntity);
       if (loginNorm === "k_arailym") return false; // Арай видит и обрабатывает все дивизионы
       return false;
     });
 
     if (forbidden.length) {
+      await client.query("ROLLBACK");
       const divisions = [...new Set(forbidden.map(row => String(row.legal_entity || "").trim() || "Без дивизиона"))];
       return res.status(403).json({
         success:false,
@@ -9006,10 +9058,10 @@ app.post("/request-items-paid-bulk", async (req, res) => {
 
     if (loginNorm === "k_arailym") {
       const delegatedRows = divisionCheck.rows.filter(row =>
-        DELEGATED_DIVISIONS.has(String(row.legal_entity || "").replace(/\s+/g, " ").trim())
+        (DELEGATED_DIVISIONS.has(String(row.legal_entity || "").replace(/\s+/g, " ").trim()) || isMadinaRegistryEntity(row.legal_entity))
       );
       const ownRows = divisionCheck.rows.filter(row =>
-        !DELEGATED_DIVISIONS.has(String(row.legal_entity || "").replace(/\s+/g, " ").trim())
+        !DELEGATED_DIVISIONS.has(String(row.legal_entity || "").replace(/\s+/g, " ").trim()) && !isMadinaRegistryEntity(row.legal_entity)
       );
 
       // Отметка Арай сохраняется только в request_items — обычную FT не меняет.
