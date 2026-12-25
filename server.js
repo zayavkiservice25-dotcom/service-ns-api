@@ -5,6 +5,10 @@
 
 require("dotenv").config();
 
+const SERVICE_NS_BUILD_ID = "SNS-HR-INTERNAL-SIGN-20261022";
+console.log("[SNS BUILD]", SERVICE_NS_BUILD_ID);
+
+
 const express = require("express");
 const cors = require("cors");
 const path = require("path");
@@ -97,6 +101,12 @@ function generateTempPassword(length = 8) {
 // INIT DB + МИГРАЦИИ
 // =====================================================
 async function initDb()  {
+  await pool.query(`CREATE TABLE IF NOT EXISTS public.supplier_view_settings (
+  user_login text PRIMARY KEY,
+  hidden_columns jsonb NOT NULL DEFAULT '[]'::jsonb,
+  column_widths jsonb NOT NULL DEFAULT '{}'::jsonb,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);`);
   // sequences
   await pool.query(`CREATE SEQUENCE IF NOT EXISTS ft_id_seq START 1;`);
   await pool.query(`CREATE SEQUENCE IF NOT EXISTS zvk_id_seq START 1;`);
@@ -123,6 +133,18 @@ mechanization text,
   await pool.query(`ALTER TABLE public.ft ADD COLUMN IF NOT EXISTS dds_article text;`);
   await pool.query(`ALTER TABLE public.ft ADD COLUMN IF NOT EXISTS contract_no text;`);
   await pool.query(`ALTER TABLE public.ft ADD COLUMN IF NOT EXISTS contract_date date;`);
+
+  // История примечаний заявки — новые сообщения добавляются, прежние не изменяются.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS lzk.request_note_history (
+      id bigserial PRIMARY KEY,
+      idzlzk text NOT NULL,
+      author_login text NOT NULL,
+      note text NOT NULL CHECK (char_length(btrim(note)) BETWEEN 1 AND 4000),
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+  `);
+  await pool.query(`CREATE INDEX IF NOT EXISTS lzk_request_note_history_lookup_idx ON lzk.request_note_history (idzlzk, id);`);
 
   // Серверные сессии: токен выдаётся один раз после входа.
   await pool.query(`
@@ -151,6 +173,34 @@ mechanization text,
   // Existing databases may have amount NOT NULL from an older schema.
   // DROP NOT NULL is idempotent and preserves all rows/amounts.
   await pool.query(`ALTER TABLE public.ft_lzk_basis ALTER COLUMN amount DROP NOT NULL;`);
+  await pool.query(`ALTER TABLE public.ft_lzk_basis ADD COLUMN IF NOT EXISTS qty numeric(20,6);`);
+  // Сумма основания рассчитывается как согласованное количество × цена.
+  await pool.query(`ALTER TABLE public.ft_lzk_basis ADD COLUMN IF NOT EXISTS unit_price numeric(18,5);`);
+  // Первая версия количества сохраняется независимо от последующих корректировок.
+  await pool.query(`ALTER TABLE lzk.requests ADD COLUMN IF NOT EXISTS initial_qty numeric(18,6);`);
+  await pool.query(`UPDATE lzk.requests SET initial_qty=fact_qty WHERE initial_qty IS NULL;`);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS lzk.request_qty_changes (
+      id bigserial PRIMARY KEY,
+      idzlzk text NOT NULL,
+      idlzk text NOT NULL,
+      original_qty numeric(18,6) NOT NULL,
+      previous_qty numeric(18,6) NOT NULL,
+      proposed_qty numeric(18,6) NOT NULL CHECK (proposed_qty >= 0),
+      status text NOT NULL CHECK (status IN ('PENDING','APPROVED','REJECTED')),
+      requested_by text NOT NULL,
+      requested_at timestamptz NOT NULL DEFAULT now(),
+      decided_by text,
+      decided_at timestamptz,
+      reason text,
+      decision_note text
+    );
+  `);
+  await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS lzk_qty_one_pending_uq
+    ON lzk.request_qty_changes (idzlzk) WHERE status='PENDING';`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS lzk_qty_history_idx
+    ON lzk.request_qty_changes (idzlzk, requested_at DESC);`);
+
   await pool.query(`CREATE INDEX IF NOT EXISTS ft_lzk_basis_zlzk_idx ON public.ft_lzk_basis (id_zlzk);`);
   await pool.query(`
     CREATE TABLE IF NOT EXISTS public.ft_lzk_basis_history (
@@ -209,8 +259,19 @@ mechanization text,
   // ДоРеестр: предварительная сумма Гулнур. Не связана с обычным to_pay.
   await pool.query(`ALTER TABLE public.zvk ADD COLUMN IF NOT EXISTS pre_registry_amount numeric(18,2);`);
 
-  await pool.query(`ALTER TABLE public.zvk DROP CONSTRAINT IF EXISTS zvk_pkey;`);
-  await pool.query(`ALTER TABLE public.zvk ADD CONSTRAINT zvk_pkey PRIMARY KEY (id);`);
+  // PK public.zvk.id сохраняется: удалять его нельзя, поскольку от него зависят FK денежных пулов.
+  // PostgreSQL: только проверка существования и создание при отсутствии.
+  await pool.query(`
+    DO $$
+    BEGIN
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'public.zvk'::regclass AND contype = 'p'
+      ) THEN
+        ALTER TABLE public.zvk ADD CONSTRAINT zvk_pkey PRIMARY KEY (id);
+      END IF;
+    END $$;
+  `);
 
   // ✅ СИНХРОНИЗИРУЕМ sequence bigserial для zvk.id (исправляет duplicate zvk_pkey)
   await pool.query(`
@@ -280,6 +341,32 @@ await pool.query(`
 await pool.query(`
   CREATE INDEX IF NOT EXISTS zvk_funding_alloc_pool_idx
   ON public.zvk_funding_pool_allocations (funding_pool_id);
+`);
+
+// =====================================================
+// Фактическое распределение ZFT по ZLZK.
+// Таблица public.zft_zlzk_allocation создаётся ОДИН РАЗ вручную SQL-миграцией.
+// Старая ft_lzk_basis НЕ удаляется и используется как legacy fallback.
+//
+// НОВАЯ СХЕМА: распределение выполняется только по сумме.
+// qty оставляем техническим полем для совместимости и сохраняем 0.
+// Старый CHECK qty > 0 мешает этой схеме, поэтому разрешаем qty = 0.
+// =====================================================
+await pool.query(`
+  DO $$
+  BEGIN
+    IF to_regclass('public.zft_zlzk_allocation') IS NOT NULL THEN
+      ALTER TABLE public.zft_zlzk_allocation
+        DROP CONSTRAINT IF EXISTS zft_zlzk_allocation_qty_check;
+
+      ALTER TABLE public.zft_zlzk_allocation
+        ALTER COLUMN qty SET DEFAULT 0;
+
+      ALTER TABLE public.zft_zlzk_allocation
+        ADD CONSTRAINT zft_zlzk_allocation_qty_check
+        CHECK (qty >= 0);
+    END IF;
+  END $$;
 `);
 
 
@@ -385,8 +472,9 @@ await pool.query(`
 
 
   // ✅ VIEW: ИСТОРИЯ
+  if (!(await pool.query("SELECT to_regclass('public.ft_zvk_history_v2') AS name")).rows[0].name) {
   await pool.query(`
-    CREATE OR REPLACE VIEW ft_zvk_history_v2 AS
+    CREATE VIEW ft_zvk_history_v2 AS
     SELECT
       f.id_ft,
       f.input_date,
@@ -398,7 +486,6 @@ await pool.query(`
       f.pay_purpose,
       f.dds_article,
       f.contract_no,
-      f.contract_date,
 
       f.invoice_no,
       f.invoice_date,
@@ -447,9 +534,12 @@ s.idlzk,
     LEFT JOIN zvk_pay p ON p.zvk_row_id = z.id;
   `);
 
+  }
+
   // ✅ VIEW: ТЕКУЩЕЕ
+  if (!(await pool.query("SELECT to_regclass('public.ft_zvk_current_v2') AS name")).rows[0].name) {
   await pool.query(`
-    CREATE OR REPLACE VIEW ft_zvk_current_v2 AS
+    CREATE VIEW ft_zvk_current_v2 AS
     WITH ranked AS (
       SELECT
         v.*,
@@ -463,6 +553,7 @@ s.idlzk,
     FROM ranked
     WHERE rn = 1
   `);
+  }
 
 
   
@@ -878,6 +969,7 @@ await pool.query(`
   await pool.query(`ALTER TABLE public.request_items ADD COLUMN IF NOT EXISTS aray_paid_by text;`);
   // Фиксируем признак «Возврат ЭСК» в строке созданного Реестра.
   await pool.query(`ALTER TABLE public.request_items ADD COLUMN IF NOT EXISTS money_type text;`);
+  await pool.query(`ALTER TABLE public.request_items ADD COLUMN IF NOT EXISTS idzlzk text;`);
   await pool.query(`ALTER TABLE public.request_items ADD COLUMN IF NOT EXISTS esk_return boolean DEFAULT false;`);
 
   await pool.query(`
@@ -1169,10 +1261,6 @@ await pool.query(`ALTER TABLE public.request_head ADD COLUMN IF NOT EXISTS acc_z
 await pool.query(`ALTER TABLE public.request_head ADD COLUMN IF NOT EXISTS acc_zhas_time timestamptz;`);
 await pool.query(`ALTER TABLE public.request_head ADD COLUMN IF NOT EXISTS acc_zhas_comment text;`);
 
-await pool.query(`ALTER TABLE public.request_head ADD COLUMN IF NOT EXISTS acc_shevchenko_name text;`);
-await pool.query(`ALTER TABLE public.request_head ADD COLUMN IF NOT EXISTS acc_shevchenko_status text;`);
-await pool.query(`ALTER TABLE public.request_head ADD COLUMN IF NOT EXISTS acc_shevchenko_time timestamptz;`);
-await pool.query(`ALTER TABLE public.request_head ADD COLUMN IF NOT EXISTS acc_shevchenko_comment text;`);
 
 await pool.query(`ALTER TABLE public.request_head ADD COLUMN IF NOT EXISTS acc_ermek_name text;`);
 await pool.query(`ALTER TABLE public.request_head ADD COLUMN IF NOT EXISTS acc_ermek_status text;`);
@@ -1936,7 +2024,8 @@ await pool.query(`
     ADD COLUMN IF NOT EXISTS comparison_protocol text,
     ADD COLUMN IF NOT EXISTS supplier_name text,
     ADD COLUMN IF NOT EXISTS contract_details text,
-    ADD COLUMN IF NOT EXISTS unit_price numeric(18,2),
+    ADD COLUMN IF NOT EXISTS unit_price numeric(18,5),
+    ADD COLUMN IF NOT EXISTS delivery_cost numeric(18,2),
     ADD COLUMN IF NOT EXISTS payment_invoice text,
     ADD COLUMN IF NOT EXISTS delivery_terms text,
     ADD COLUMN IF NOT EXISTS payment_terms text,
@@ -1944,6 +2033,13 @@ await pool.query(`
     ADD COLUMN IF NOT EXISTS onec_receipt_status text,
     ADD COLUMN IF NOT EXISTS purchase_status_note text,
     ADD COLUMN IF NOT EXISTS documents_esf text;`);
+
+  // Цена за единицу: 5 знаков после запятой для уже существующей базы.
+  // ADD COLUMN IF NOT EXISTS не меняет тип существующего столбца.
+  await pool.query(`
+    ALTER TABLE lzk.supply
+    ALTER COLUMN unit_price TYPE numeric(18,5);
+  `);
 
   await pool.query(`
     ALTER TABLE lzk.limits
@@ -2203,6 +2299,58 @@ async function getAuthenticatedFtUser(req, db = pool) {
   `, [hashFtAuthToken(match[1])]);
   return result.rows[0] || null;
 }
+async function getAuthenticatedFtUserOrLogin(req, loginValue, db = pool) {
+  // SECURITY: Login alone is not proof of identity. Only a valid Bearer token is accepted.
+  // The loginValue parameter remains for compatibility with existing call sites.
+  const byToken = await getAuthenticatedFtUser(req, db);
+  if (!byToken) return null;
+  if (loginValue && String(loginValue).trim().toLowerCase() !== String(byToken.login).trim().toLowerCase()) {
+    return null;
+  }
+  return byToken;
+}
+
+
+// История примечаний только для Панели снабженца.
+// Существующее r.note сохраняется как legacy и не редактируется этим API.
+app.get('/lzk/request-notes', async (req, res) => {
+  try {
+    const user = await getAuthenticatedFtUser(req);
+    if (!user) return res.status(401).json({success:false,error:'AUTH_REQUIRED'});
+    const id = String(req.query.idzlzk || '').trim().toUpperCase();
+    if (!/^ZLZK\d+$/.test(id)) return res.status(400).json({success:false,error:'INVALID_ZLZK'});
+    const found = await pool.query('SELECT idzlzk,initiator,note FROM lzk.requests WHERE idzlzk=$1 LIMIT 1',[id]);
+    if (!found.rowCount) return res.status(404).json({success:false,error:'ZLZK_NOT_FOUND'});
+    const access = await pool.query('SELECT role_lzk FROM public.users WHERE lower(trim(login))=lower($1) LIMIT 1',[user.login]);
+    const role = String(access.rows[0]?.role_lzk || '').trim().toLowerCase();
+    if (String(found.rows[0].initiator || '').trim().toLowerCase() !== String(user.login).toLowerCase() && !['admin','editor','supervisor','supplier','operator','pto'].includes(role) && String(user.login).toLowerCase() !== 'z_karlygash')
+      return res.status(403).json({success:false,error:'NO_RIGHTS'});
+    const notes = await pool.query('SELECT id,author_login,note,created_at FROM lzk.request_note_history WHERE idzlzk=$1 ORDER BY id ASC',[id]);
+    return res.json({success:true,idzlzk:id,legacy_note:found.rows[0].note || '',rows:notes.rows});
+  } catch (e) { console.error('LZK NOTE LIST:',e); return res.status(500).json({success:false,error:e.message}); }
+});
+app.post('/lzk/request-notes', async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const user = await getAuthenticatedFtUser(req,client);
+    if (!user) return res.status(401).json({success:false,error:'AUTH_REQUIRED'});
+    const id = String(req.body?.idzlzk || '').trim().toUpperCase();
+    const note = String(req.body?.note || '').trim();
+    if (!/^ZLZK\d+$/.test(id) || !note || note.length > 4000) return res.status(400).json({success:false,error:'INVALID_NOTE'});
+    await client.query('BEGIN');
+    const found = await client.query('SELECT initiator FROM lzk.requests WHERE idzlzk=$1 FOR UPDATE',[id]);
+    if (!found.rowCount) {await client.query('ROLLBACK');return res.status(404).json({success:false,error:'ZLZK_NOT_FOUND'});}
+    const access = await client.query('SELECT role_lzk FROM public.users WHERE lower(trim(login))=lower($1) LIMIT 1',[user.login]);
+    const role = String(access.rows[0]?.role_lzk || '').trim().toLowerCase();
+    if (String(found.rows[0].initiator || '').trim().toLowerCase() !== String(user.login).toLowerCase() && !['admin','editor','supervisor','supplier','operator','pto'].includes(role) && String(user.login).toLowerCase() !== 'z_karlygash') {
+      await client.query('ROLLBACK');return res.status(403).json({success:false,error:'NO_RIGHTS'});
+    }
+    const saved = await client.query('INSERT INTO lzk.request_note_history (idzlzk,author_login,note) VALUES ($1,$2,$3) RETURNING id,author_login,note,created_at',[id,user.login,note]);
+    await client.query('COMMIT');
+    return res.json({success:true,row:saved.rows[0]});
+  } catch (e) {try {await client.query('ROLLBACK');}catch(_){} console.error('LZK NOTE ADD:',e);return res.status(500).json({success:false,error:e.message});}
+  finally {client.release();}
+});
 
 app.post("/login", async (req, res) => {
   try {
@@ -2256,6 +2404,7 @@ return res.json({
     role_ft: user.role_ft,
     role_hr: user.role_hr,
     role_lzk: user.role_lzk,
+    role_contracts: user.role_contracts,
     first_name: user.first_name,
     last_name: user.last_name
   }
@@ -2289,6 +2438,7 @@ SELECT
   role_ft,
   role_hr,
   role_lzk,
+  role_contracts,
   first_name,
   last_name,
   middle_name,
@@ -2334,6 +2484,7 @@ app.get("/employees", async (req, res) => {
         role_ft,
         role_hr,
         role_lzk,
+        role_contracts,
         is_active,
         created_at,
         login
@@ -2359,7 +2510,7 @@ app.post("/update-user-roles", async (req, res) => {
   const client = await pool.connect();
 
   try {
-    const { login, role_ft, role_hr, role_lzk, actor_login } = req.body || {};
+    const { login, role_ft, role_hr, role_lzk, role_contracts, actor_login } = req.body || {};
 
     const loginNorm = String(login || "").trim();
     const actorLoginNorm = String(actor_login || "").trim();
@@ -2367,6 +2518,11 @@ app.post("/update-user-roles", async (req, res) => {
     const newRoleFt = String(role_ft || "").trim().toLowerCase();
     const newRoleHr = String(role_hr || "").trim().toLowerCase();
     const newRoleLzk = String(role_lzk || "").trim().toLowerCase();
+    const requestedContracts = role_contracts === undefined ? undefined : String(role_contracts || "").trim().toLowerCase();
+    const allowedContracts = ["init", "law", "snab", "pto", "mech", "acc", "rp", "dirb", "dir", "fin", "admin", "obs"];
+    const authenticated = await getAuthenticatedFtUserOrLogin(req, actorLoginNorm, client);
+    if (!authenticated || String(authenticated.login).trim().toLowerCase() !== "admin") return res.status(403).json({success:false,message:"Требуется подтвержденная сессия администратора"});
+    if (requestedContracts && !allowedContracts.includes(requestedContracts)) return res.status(400).json({success:false,message:"Недопустимая роль договоров"});
 
     const allowedRoles = [
   "initiator",
@@ -2406,7 +2562,7 @@ app.post("/update-user-roles", async (req, res) => {
     await client.query("BEGIN");
 
     const actorRes = await client.query(`
-      SELECT id, login, role_ft, role_hr, role_lzk
+      SELECT id, login, role_ft, role_hr, role_lzk, role_contracts
       FROM public.users
       WHERE lower(trim(login)) = lower(trim($1))
       LIMIT 1
@@ -2432,10 +2588,10 @@ app.post("/update-user-roles", async (req, res) => {
     }
 
     const userRes = await client.query(`
-      SELECT id, login, role_ft, role_hr, role_lzk
+      SELECT id, login, role_ft, role_hr, role_lzk, role_contracts
       FROM public.users
       WHERE lower(trim(login)) = lower(trim($1))
-      LIMIT 1
+      LIMIT 1 FOR UPDATE
     `, [loginNorm]);
 
     if (!userRes.rows.length) {
@@ -2451,11 +2607,13 @@ app.post("/update-user-roles", async (req, res) => {
     const oldRoleFt = String(user.role_ft || "").trim().toLowerCase();
     const oldRoleHr = String(user.role_hr || "").trim().toLowerCase();
     const oldRoleLzk = String(user.role_lzk || "").trim().toLowerCase();
+    const oldRoleContracts = String(user.role_contracts || "").trim().toLowerCase();
+    const newRoleContracts = requestedContracts === undefined ? oldRoleContracts : requestedContracts;
 
     if (
       oldRoleFt === newRoleFt &&
       oldRoleHr === newRoleHr &&
-      oldRoleLzk === newRoleLzk
+      oldRoleLzk === newRoleLzk && oldRoleContracts === newRoleContracts
     ) {
       await client.query("ROLLBACK");
       return res.json({
@@ -2466,7 +2624,8 @@ app.post("/update-user-roles", async (req, res) => {
           login: user.login,
           role_ft: user.role_ft,
           role_hr: user.role_hr,
-          role_lzk: user.role_lzk
+          role_lzk: user.role_lzk,
+          role_contracts: user.role_contracts
         }
       });
     }
@@ -2475,11 +2634,13 @@ app.post("/update-user-roles", async (req, res) => {
       UPDATE public.users
       SET role_ft = NULLIF($1, ''),
           role_hr = NULLIF($2, ''),
-          role_lzk = NULLIF($3, '')
-      WHERE lower(trim(login)) = lower(trim($4))
-      RETURNING id, login, role_ft, role_hr, role_lzk
-    `, [newRoleFt, newRoleHr, newRoleLzk, loginNorm]);
+          role_lzk = NULLIF($3, ''),
+          role_contracts = NULLIF($4, '')
+      WHERE lower(trim(login)) = lower(trim($5))
+      RETURNING id, login, role_ft, role_hr, role_lzk, role_contracts
+    `, [newRoleFt, newRoleHr, newRoleLzk, newRoleContracts, loginNorm]);
 
+    if (oldRoleFt !== newRoleFt || oldRoleHr !== newRoleHr || oldRoleLzk !== newRoleLzk) {
     await client.query(`
       INSERT INTO public.user_role_history
       (
@@ -2502,6 +2663,7 @@ app.post("/update-user-roles", async (req, res) => {
       oldRoleLzk || null,
       newRoleLzk
     ]);
+    }
 
     await client.query("COMMIT");
 
@@ -2690,7 +2852,7 @@ app.post("/ft-update-main", async (req, res) => {
     }
 
     // Доступ только b_erkin, s_zhasulan и a_zaitova.
-    if (!["b_erkin", "s_zhasulan", "a_zaitova"].includes(actor)) {
+    if (!["b_erkin", "s_zhasulan", "k_ermek", "a_zaitova"].includes(actor)) {
       return res.status(403).json({ success:false, error:"NO_RIGHTS" });
     }
 
@@ -2722,6 +2884,14 @@ app.post("/ft-update-main", async (req, res) => {
       }
     }
 
+    // Количество и итог счёта ЛЗК изменяются только через согласование ЗЛЗК
+    // и ввод цены; общий /ft-update-main не может заменить рассчитанную сумму.
+    if (sumValue !== null) {
+      const locked = await pool.query(`SELECT 1 FROM public.ft f WHERE f.id_ft=$1
+        AND (COALESCE(f.source_type,'MANUAL')='LZK'
+          OR EXISTS(SELECT 1 FROM public.ft_lzk_basis b WHERE b.id_ft=f.id_ft))`,[idFt]);
+      if (locked.rowCount) return res.status(409).json({success:false,error:'LZK_FT_AMOUNT_IS_CALCULATED_FROM_PRICE'});
+    }
     const r = await pool.query(`
       UPDATE public.ft
       SET
@@ -2855,14 +3025,14 @@ function getDivisionPayRule(login) {
   if (lg === "s_zhasulan") {
     return {
       mode: "only",
-      divisions: ["СК Жилой дом", "Smart Estate", "Sapa asphalt"]
+      divisions: ["СК Жилой дом", "ИП КСС", "Smart Estate", "Sapa asphalt"]
     };
   }
 
   if (lg === "k_arailym") {
     return {
       mode: "except",
-      divisions: ["СК Жилой дом", "Smart Estate", "Sapa asphalt"]
+      divisions: ["СК Жилой дом", "ИП КСС", "Smart Estate", "Sapa asphalt"]
     };
   }
 
@@ -2880,7 +3050,12 @@ function canSetPaid(login, roleFt) {
 }
 
 async function canEditRowByLogin(poolOrClient, zvk_row_id, login) {
-  const rid = Number(zvk_row_id);
+  
+  const normalizedLogin = String(login || "").trim().toLowerCase();
+  if (normalizedLogin === "s_zhasulan" || normalizedLogin === "k_ermek") {
+    return true;
+  }
+const rid = Number(zvk_row_id);
   const lg = normLogin(login);
 
   if (!rid || Number.isNaN(rid) || !lg) return false;
@@ -3175,6 +3350,120 @@ async function markRowsAsRegistryCreated(client, rowIds) {
   `, [ids]);
 }
 
+
+// Предпросмотр строк перед созданием заявки.
+// Возвращает только выбранные row_ids и не создаёт request_head/request_items.
+app.post("/request-preview", async (req, res) => {
+  try {
+    const rowIds = Array.isArray(req.body?.row_ids)
+      ? [...new Set(req.body.row_ids.map(Number).filter(Boolean))]
+      : [];
+
+    const login = String(req.body?.login || "").trim();
+
+    if (!rowIds.length) {
+      return res.status(400).json({ success:false, error:"row_ids required" });
+    }
+
+    if (!login) {
+      return res.status(400).json({ success:false, error:"login required" });
+    }
+
+    const activeUser = await pool.query(`
+      SELECT login
+      FROM public.users
+      WHERE lower(trim(login)) = lower(trim($1))
+        AND COALESCE(active, true) = true
+      LIMIT 1
+    `, [login]);
+
+    if (!activeUser.rowCount) {
+      return res.status(403).json({ success:false, error:"USER_NOT_ALLOWED" });
+    }
+
+    const rows = await pool.query(`
+      SELECT
+        v.zvk_row_id,
+        v.id_ft,
+        v.id_zvk,
+        v.object,
+        v.input_name,
+        v.contractor,
+        v.pay_purpose,
+        v.dds_article,
+        v.contract_no,
+        v.invoice_no,
+        v.invoice_date,
+        v.invoice_pdf,
+        v.src_d,
+        v.src_o,
+        v.money_type,
+        v.idlzk,
+        v.to_pay,
+        COALESCE(v.esk_return, false) AS esk_return,
+        COALESCE(v.acc_buh_status, '') AS acc_buh_status
+      FROM public.ft_zvk_current_v2 v
+      WHERE v.zvk_row_id = ANY($1::bigint[])
+      ORDER BY array_position($1::bigint[], v.zvk_row_id)
+    `, [rowIds]);
+
+    if (!rows.rowCount) {
+      return res.status(404).json({ success:false, error:"Строки ФТ не найдены" });
+    }
+
+    return res.json({
+      success:true,
+      items:rows.rows
+    });
+  } catch (e) {
+    console.error("request-preview error:", e);
+    return res.status(500).json({ success:false, error:e.message || String(e) });
+  }
+});
+
+// Те же признаки, что в getDicts() формы ФТ.
+let ftZlzkRulesCache;
+async function ftZlzkRules() {
+  if (ftZlzkRulesCache && Date.now() < ftZlzkRulesCache.expires) return ftZlzkRulesCache;
+  async function allowed(sheet, nameCol, flagCol) {
+    const url = 'https://docs.google.com/spreadsheets/d/' + ISMAGULOV_DDS_SPREADSHEET_ID +
+      '/gviz/tq?tqx=out:csv&headers=1&sheet=' + encodeURIComponent(sheet);
+    const response = await fetch(url, {signal: AbortSignal.timeout(10000)});
+    const csv = await response.text();
+    const [header, ...rows] = parseSimpleCsv(csv);
+    if (!response.ok || csv.trimStart().startsWith('<') || !header || header.length <= flagCol)
+      throw new Error('Не удалось проверить справочник «' + sheet + '». Повторите сохранение.');
+    return new Set(rows.filter(r => normalizeRequestDds(r[flagCol]) === 'да')
+      .map(r => normalizeRequestDds(r[nameCol])).filter(Boolean));
+  }
+  const [objects, articles] = await Promise.all([allowed('Объект',0,3), allowed('Статья ДДС',1,6)]);
+  ftZlzkRulesCache = {objects, articles, expires:Date.now()+60000};
+  return ftZlzkRulesCache;
+}
+
+const FT_MANUAL_LZK_MESSAGE = "По выбранному объекту и статье ДДС необходимо создавать счет через ЛЗК. Создайте счет в разделе «Панель снабженца».";
+function ftManualRequiresLzk_(rules, object, article) {
+  return rules.objects.has(normalizeRequestDds(object)) && rules.articles.has(normalizeRequestDds(article));
+}
+app.post('/ft-manual-check', async (req, res) => {
+  try {
+    const rows = req.body?.rows;
+    if (!Array.isArray(rows) || !rows.length || rows.length > 500 || rows.some(r => !r || typeof r.object !== 'string' || typeof r.dds_article !== 'string'))
+      return res.status(400).json({success:false,error:'Некорректные данные счета'});
+    const rules = await ftZlzkRules();
+    const index = rows.findIndex(r => ftManualRequiresLzk_(rules,r.object,r.dds_article));
+    if (index !== -1) return res.status(409).json({success:false,error:'Счет № '+(index+1)+': '+FT_MANUAL_LZK_MESSAGE});
+    return res.json({success:true});
+  } catch (e) {
+    return res.status(503).json({success:false,error:'Не удалось проверить справочники ЛЗК. Повторите отправку.'});
+  }
+});
+
+async function checkFtZlzkRows(db, ids, opts={}) {
+  // В ЗФТ больше нет обязательного распределения по ЗЛЗК.
+  return;
+}
+
 app.post("/create-request", async (req, res) => {
   const client = await pool.connect();
 
@@ -3200,6 +3489,7 @@ app.post("/create-request", async (req, res) => {
     }
 
     await client.query("BEGIN");
+    await checkFtZlzkRows(client, ids);
 
     const createdRequests = [];
 
@@ -3235,6 +3525,7 @@ app.post("/create-request", async (req, res) => {
           src_o,
           money_type,
           idlzk,
+          idzlzk,
           to_pay,
           esk_return
         )
@@ -3256,6 +3547,11 @@ app.post("/create-request", async (req, res) => {
           v.src_o,
           v.money_type,
           v.idlzk,
+          COALESCE((
+            SELECT string_agg(DISTINCT a.id_zlzk, ', ' ORDER BY a.id_zlzk)
+            FROM public.zft_zlzk_allocation a
+            WHERE a.zvk_row_id = v.zvk_row_id
+          ), ''),
           v.to_pay,
           COALESCE(v.esk_return, false)
         FROM public.ft_zvk_current_v2 v
@@ -3303,10 +3599,6 @@ END,
 acc_zaitova_time = NULL,
 acc_zaitova_comment = NULL,
 
-acc_shevchenko_name = 'Шевченко Владимир',
-          acc_shevchenko_status = 'Ожидает',
-          acc_shevchenko_time = NULL,
-          acc_shevchenko_comment = NULL,
 
           acc_marat_name = 'Койлибаев Марат',
           acc_marat_status = 'Ожидает',
@@ -3395,7 +3687,7 @@ createdRequests.push({
 
     console.error("CREATE-REQUEST ERROR:", e);
 
-    return res.status(500).json({
+    return res.status(e.status || 500).json({
       success: false,
       error: e.message
     });
@@ -3430,6 +3722,7 @@ app.post("/create-registry", async (req, res) => {
     }
 
     await client.query("BEGIN");
+    await checkFtZlzkRows(client, ids);
 
     const head = await client.query(`
       INSERT INTO public.registry_head
@@ -3516,7 +3809,7 @@ app.post("/create-registry", async (req, res) => {
 
     console.error("CREATE-REGISTRY ERROR:", e);
 
-    return res.status(500).json({
+    return res.status(e.status || 500).json({
       success: false,
       error: e.message
     });
@@ -3657,7 +3950,7 @@ app.post("/request-created-bulk", async (req, res) => {
       });
     }
 
-    const isBerkinOrZhasulan = ["b_erkin", "s_zhasulan", "a_zaitova", "t_serik"].includes(login);
+    const isBerkinOrZhasulan = ["b_erkin", "s_zhasulan", "k_ermek", "a_zaitova", "t_serik"].includes(login);
 
     /*
       Пустое значение вручную могут устанавливать b_erkin, s_zhasulan и a_zaitova.
@@ -4032,24 +4325,8 @@ app.get("/request-list", async (req, res) => {
     const params = [];
 
     if (login === "a_zaitova") {
-      // Заитова Алия видит только заявки ЮрЛицо = Сервис НС.
-      params.push("Сервис НС");
-      whereSql = `
-        WHERE EXISTS (
-          SELECT 1
-          FROM public.request_items ri
-          LEFT JOIN public.ft_zvk_current_v2 cur
-            ON cur.zvk_row_id = ri.zvk_row_id
-          WHERE ri.request_id = request_head.id
-            AND lower(trim(
-              COALESCE(
-                NULLIF(cur.legal_entity, ''),
-                NULLIF(ri.src_d, ''),
-                ''
-              )
-            )) = lower($1)
-        )
-      `;
+      // Просмотр всех ЮрЛиц. Ограничения согласования остаются в обработчике действий.
+      whereSql = "";
 
 } else if (login === "s_zhasulan") {
   // Сулейменов видит ВСЕ реестры,
@@ -4069,7 +4346,6 @@ app.get("/request-list", async (req, res) => {
       `;
 
     } else if (
-      login === "v_shevchenko" ||
       login === "k_marat" ||
       login === "k_ermek"
     ) {
@@ -4096,6 +4372,7 @@ app.get("/request-list", async (req, res) => {
       login === "t_serik" ||
       login === "k_arailym" ||
       login === "zh_elena" ||
+      login === "e_muhtar" ||
       roleFt === "admin" ||
       roleFt === "админ" ||
       roleFt === "administrator"
@@ -4142,10 +4419,6 @@ app.get("/request-list", async (req, res) => {
         acc_zhas_time,
         acc_zhas_comment,
 
-        acc_shevchenko_name,
-        acc_shevchenko_status,
-        acc_shevchenko_time,
-        acc_shevchenko_comment,
 
         acc_marat_name,
         acc_marat_status,
@@ -4236,6 +4509,11 @@ app.get("/request-list", async (req, res) => {
           cur.idlzk,
           ''
         ) AS idlzk,
+        COALESCE(i.idzlzk, (
+            SELECT string_agg(DISTINCT a.id_zlzk, ', ' ORDER BY a.id_zlzk)
+            FROM public.zft_zlzk_allocation a
+            WHERE a.zvk_row_id = i.zvk_row_id
+          ), '') AS idzlzk,
 
         COALESCE(cur.to_pay, i.to_pay) AS to_pay,
         COALESCE(cur.esk_return, i.esk_return, false) AS esk_return,
@@ -4261,8 +4539,6 @@ app.get("/request-list", async (req, res) => {
           AS acc_zaitova_status,
         COALESCE(h.acc_zhas_status, 'Ожидает')
           AS acc_zhas_status,
-        COALESCE(h.acc_shevchenko_status, 'Ожидает')
-          AS acc_shevchenko_status,
         COALESCE(h.acc_marat_status, 'Ожидает')
           AS acc_marat_status,
         COALESCE(h.acc_ermek_status, 'Ожидает')
@@ -4273,7 +4549,6 @@ app.get("/request-list", async (req, res) => {
         h.acc_zhasulan_time,
         h.acc_zaitova_time,
         h.acc_zhas_time,
-        h.acc_shevchenko_time,
         h.acc_marat_time,
         h.acc_ermek_time,
         h.approve_ermek_time,
@@ -4284,8 +4559,6 @@ app.get("/request-list", async (req, res) => {
           AS acc_zaitova_comment,
         COALESCE(h.acc_zhas_comment, '')
           AS acc_zhas_comment,
-        COALESCE(h.acc_shevchenko_comment, '')
-          AS acc_shevchenko_comment,
         COALESCE(h.acc_marat_comment, '')
           AS acc_marat_comment,
         COALESCE(h.acc_ermek_comment, '')
@@ -4411,7 +4684,11 @@ async function getFtAvailableAmount(client, idFt, excludeRowId = null) {
 }
 
 app.post("/zvk-save", async (req, res) => {
+  const client = await pool.connect();
+  let transaction = false;
   try {
+    await client.query("BEGIN");
+    transaction = true;
     const {
       id_ft,
       zvk_row_id,
@@ -4439,7 +4716,7 @@ app.post("/zvk-save", async (req, res) => {
       isTruthy(is_admin) ||
       isTruthy(is_all) ||
       isTruthy(can_edit_all) ||
-      ["b_erkin", "s_zhasulan", "a_zaitova", "t_serik"].includes(actor.toLowerCase());
+      ["b_erkin", "s_zhasulan", "k_ermek", "a_zaitova", "t_serik"].includes(actor.toLowerCase());
 
     const ft = String(id_ft).trim();
    let flag = String(request_flag || "Нет").trim();
@@ -4459,7 +4736,7 @@ const toPayNum = isNoRequest
         : Number(to_pay)
     );
 
-    if (Number.isNaN(toPayNum)) {
+    if (!Number.isFinite(toPayNum) || toPayNum < 0) {
       return res.status(400).json({ success:false, error:"to_pay must be number" });
     }
 
@@ -4487,7 +4764,7 @@ const toPayNum = isNoRequest
       }
 
       if (!adminOk) {
-        const ok = await canEditRowByLogin(pool, rid, actor);
+        const ok = await canEditRowByLogin(client, rid, actor);
         if (!ok) {
           return res.status(403).json({ success:false, error:"NO_RIGHTS_THIS_ROW" });
         }
@@ -4499,8 +4776,9 @@ const toPayNum = isNoRequest
 
       // Серверная защита от превышения остатка.
       // Считаем по ВСЕЙ истории FT, а текущую редактируемую строку исключаем.
+      await saveZftAllocationAtomic(client,req,ft,rid,flag,toPayNum);
       if (flag === "Да") {
-        const balance = await getFtAvailableAmount(pool, ft, rid);
+        const balance = await getFtAvailableAmount(client, ft, rid);
 
         if (!balance.exists) {
           return res.status(404).json({ success:false, error:"FT_NOT_FOUND" });
@@ -4517,7 +4795,7 @@ const toPayNum = isNoRequest
         }
       }
 
-      const upd = await pool.query(`
+      const upd = await client.query(`
         UPDATE public.zvk
            SET request_flag = $1,
                to_pay       = $2,
@@ -4548,7 +4826,7 @@ const toPayNum = isNoRequest
       // 2) очищаем Источник Объект;
       // 3) очищаем РеестрСоздано.
       if (flag === "Нет") {
-        await pool.query(`
+        await client.query(`
           INSERT INTO public.zvk_status (zvk_row_id, src_o, chief_approved, status_time)
           VALUES ($1, '', NULL, NOW())
           ON CONFLICT (zvk_row_id)
@@ -4564,9 +4842,11 @@ const toPayNum = isNoRequest
       // Поэтому при Заявка=Нет его запускать нельзя, иначе ZFT3200 станет ZFT3344.
 const rebuild =
   flag === "Да" && toPayNum > 0
-    ? await rebuildFtTail(pool, rid)
+    ? await rebuildFtTail(client, rid)
     : null;
 
+      await client.query("COMMIT");
+      transaction = false;
       return res.json({
         success: true,
         updated: true,
@@ -4580,7 +4860,7 @@ const rebuild =
     // ✅ если zvk_row_id не пришёл, но админ/система ставит Заявка=Нет,
     // обновляем последнюю строку этого id_ft и НЕ создаём новый ZFT.
     if (flag === "Нет") {
-      const lastExisting = await pool.query(
+      const lastExisting = await client.query(
         `
         SELECT z.id
         FROM public.zvk z
@@ -4597,13 +4877,13 @@ const rebuild =
 
       if (lastRid) {
         if (!adminOk) {
-          const ok = await canEditRowByLogin(pool, lastRid, actor);
+          const ok = await canEditRowByLogin(client, lastRid, actor);
           if (!ok) {
             return res.status(403).json({ success:false, error:"NO_RIGHTS_THIS_ROW" });
           }
         }
 
-        const updNoId = await pool.query(`
+        const updNoId = await client.query(`
           UPDATE public.zvk
              SET request_flag = 'Нет',
                  to_pay       = 0,
@@ -4615,7 +4895,7 @@ const rebuild =
            RETURNING id, id_zvk, id_ft, zvk_date, zvk_name, to_pay, request_flag
         `, [lastRid]);
 
-        await pool.query(`
+        await client.query(`
           INSERT INTO public.zvk_status (zvk_row_id, src_o, chief_approved, status_time)
           VALUES ($1, '', NULL, NOW())
           ON CONFLICT (zvk_row_id)
@@ -4625,6 +4905,8 @@ const rebuild =
             status_time = NOW()
         `, [lastRid]);
 
+        await client.query("COMMIT");
+        transaction = false;
         return res.json({
           success: true,
           updated: true,
@@ -4639,13 +4921,13 @@ const rebuild =
 
     // ✅ ниже старая логика создания новой строки, если zvk_row_id не пришёл
     if (!adminOk) {
-      const ok = await canEditFtByLogin(pool, id_ft, actor);
+      const ok = await canEditFtByLogin(client, id_ft, actor);
       if (!ok) {
         return res.status(403).json({ success:false, error:"NO_RIGHTS_THIS_FT" });
       }
     }
 
-    const exists = await pool.query(
+    const exists = await client.query(
       `SELECT 1 FROM public.zvk WHERE id_ft = $1 LIMIT 1`,
       [ft]
     );
@@ -4670,7 +4952,7 @@ const rebuild =
       finalFlag = flag;
     }
 
-    const lastCycle = await pool.query(
+    const lastCycle = await client.query(
       `
       SELECT z.id_zvk
       FROM public.zvk z
@@ -4687,7 +4969,7 @@ const rebuild =
     let id_zvk = lastCycle.rows[0]?.id_zvk || null;
 
     if (id_zvk) {
-      const lastRow = await pool.query(
+      const lastRow = await client.query(
         `
         SELECT z.id
         FROM public.zvk z
@@ -4701,7 +4983,7 @@ const rebuild =
       const lastRowId = lastRow.rows[0]?.id || null;
 
       if (lastRowId) {
-        const paid = await pool.query(
+        const paid = await client.query(
           `SELECT is_paid FROM public.zvk_pay WHERE zvk_row_id = $1`,
           [Number(lastRowId)]
         );
@@ -4713,14 +4995,15 @@ const rebuild =
     }
 
     if (!id_zvk) {
-      const created = await pool.query(
+      const created = await client.query(
         `SELECT 'ZFT' || nextval('public.zvk_id_seq')::text AS id_zvk`
       );
       id_zvk = created.rows[0].id_zvk;
     }
 
     if (finalFlag === "Да") {
-      const balance = await getFtAvailableAmount(pool, ft, null);
+      await checkFtZlzkRows(client,[],{idFt:ft});
+      const balance = await getFtAvailableAmount(client, ft, null);
 
       if (!balance.exists) {
         return res.status(404).json({ success:false, error:"FT_NOT_FOUND" });
@@ -4737,7 +5020,7 @@ const rebuild =
       }
     }
 
-    const r = await pool.query(
+    const r = await client.query(
       `
       INSERT INTO public.zvk
         (id_zvk, id_ft, zvk_date, zvk_name, to_pay, return_amount, esk_return, request_flag)
@@ -4759,9 +5042,11 @@ const rebuild =
     let rebuild = null;
 
     if (finalFlag === "Да") {
-      rebuild = await rebuildFtTail(pool, Number(r.rows[0].id));
+      rebuild = await rebuildFtTail(client, Number(r.rows[0].id));
     }
 
+    await client.query("COMMIT");
+    transaction = false;
     return res.json({
       success: true,
       row: r.rows[0],
@@ -4772,7 +5057,9 @@ const rebuild =
 
   } catch (e) {
     console.error("ZVK-SAVE ERROR:", e);
-    return res.status(500).json({ success:false, error:e.message });
+    return res.status(e.status || 500).json({ success:false, error:e.message });
+  } finally {
+    try { if (transaction) await client.query("ROLLBACK"); } finally { client.release(); }
   }
 });
 app.post("/zvk-bulk-request-flag", async (req, res) => {
@@ -4804,13 +5091,14 @@ app.post("/zvk-bulk-request-flag", async (req, res) => {
       isTruthy(is_admin) ||
       isTruthy(is_all) ||
       isTruthy(can_edit_all) ||
-      ["b_erkin", "s_zhasulan", "a_zaitova", "t_serik"].includes(actor.toLowerCase());
+      ["b_erkin", "s_zhasulan", "k_ermek", "a_zaitova", "t_serik"].includes(actor.toLowerCase());
 
     if (!adminOk) {
       return res.status(403).json({ success:false, error:"NO_RIGHTS" });
     }
 
     await client.query("BEGIN");
+    if (flag === "Да") await checkFtZlzkRows(client, ids);
 
     await client.query(`
       UPDATE public.zvk
@@ -4866,7 +5154,7 @@ app.post("/zvk-bulk-request-flag", async (req, res) => {
   } catch (e) {
     try { await client.query("ROLLBACK"); } catch (_) {}
     console.error("zvk-bulk-request-flag error:", e);
-    return res.status(500).json({ success:false, error:e.message });
+    return res.status(e.status || 500).json({ success:false, error:e.message });
   } finally {
     client.release();
   }
@@ -4923,7 +5211,7 @@ app.post("/zvk-return-amount", async (req, res) => {
       return res.status(409).json({ success:false, error:"Возврат уже закрыт как «Полностью возвращено»" });
     }
 
-    const adminOk = ["b_erkin", "s_zhasulan", "admin", "a_zaitova"].includes(login);
+    const adminOk = ["b_erkin", "s_zhasulan", "k_ermek", "admin", "a_zaitova"].includes(login);
     if (!adminOk) {
       const ownerOk = await canEditRowByLogin(pool, rid, login);
       if (!ownerOk) {
@@ -4972,7 +5260,7 @@ app.post("/zvk-status-row", async (req, res) => {
       isTruthy(is_admin) ||
       isTruthy(can_edit_all) ||
       String(is_all || "0") === "1" ||
-      ["b_erkin", "s_zhasulan", "a_zaitova"].includes(actor.toLowerCase());
+      ["b_erkin", "s_zhasulan", "k_ermek", "a_zaitova"].includes(actor.toLowerCase());
 
     if (!adminOk) {
       const ok = await canEditRowByLogin(pool, rid, actor);
@@ -5318,10 +5606,10 @@ app.post("/zvk-pay-row", async (req, res) => {
       is_admin === true || is_admin === 1 || is_admin === "1" ||
       String(is_admin).toLowerCase() === "true";
 
-    const payOk = adminOk || ["b_erkin", "s_zhasulan", "a_zaitova"].includes(actor);
+    const payOk = adminOk || ["b_erkin", "s_zhasulan", "k_ermek", "a_zaitova"].includes(actor);
 
     if (!payOk) {
-      return res.status(403).json({ success:false, error:"only b_erkin/s_zhasulan/a_zaitova/admin allowed" });
+      return res.status(403).json({ success:false, error:"only b_erkin/s_zhasulan/k_ermek/a_zaitova/admin allowed" });
     }
 
     if (!zvk_row_id) {
@@ -5339,6 +5627,8 @@ app.post("/zvk-pay-row", async (req, res) => {
       rawReg === "" || rawReg === "-" || rawReg === "—"
         ? null
         : rawReg;
+
+    if (reg === "Да") await checkFtZlzkRows(client,[Number(zvk_row_id)]);
 
     const rawPaid =
       is_paid === undefined || is_paid === null
@@ -5413,7 +5703,7 @@ app.post("/zvk-pay-row", async (req, res) => {
   } catch (e) {
     await client.query("ROLLBACK");
     console.error("ZVK-PAY-ROW ERROR:", e);
-    return res.status(500).json({ success:false, error:e.message });
+    return res.status(e.status || 500).json({ success:false, error:e.message });
   } finally {
     client.release();
   }
@@ -5651,7 +5941,13 @@ if (isAdmin || isAll) {
     // Вкладки взаимоисключающие. Основание — наличие привязанных ZLZK
     // либо явно отмеченный источник LZK (для старых записей).
     const lzkInvoiceCondition = `(
-      EXISTS (SELECT 1 FROM public.ft_lzk_basis fbl WHERE fbl.id_ft = v.id_ft)
+      EXISTS (
+        SELECT 1
+        FROM public.zft_zlzk_allocation zza
+        JOIN public.zvk zz ON zz.id = zza.zvk_row_id
+        WHERE zz.id_ft = v.id_ft
+      )
+      OR EXISTS (SELECT 1 FROM public.ft_lzk_basis fbl WHERE fbl.id_ft = v.id_ft)
       OR EXISTS (SELECT 1 FROM public.ft fo WHERE fo.id_ft = v.id_ft AND COALESCE(fo.source_type, 'MANUAL') = 'LZK')
     )`;
     where.push(ftView === 'lzk' ? lzkInvoiceCondition : `NOT ${lzkInvoiceCondition}`);
@@ -5718,6 +6014,8 @@ const query = `
   SELECT
     v.*,
 
+    ft_origin.source_type AS source_type,
+
     -- Берём сумму ДоРеестра напрямую из живой строки public.zvk.
     -- Так отображение не зависит от того, успел ли пересоздаться VIEW.
     zlive.pre_registry_amount AS pre_registry_amount_live,
@@ -5739,10 +6037,22 @@ const query = `
     ) AS pre_registry_sent
 
   FROM balance_rows v
+  JOIN public.ft ft_origin ON ft_origin.id_ft = v.id_ft
 
   LEFT JOIN LATERAL (
-    SELECT string_agg(b.id_zlzk, ', ' ORDER BY b.id_zlzk) AS idzlzk_ids
-    FROM (SELECT DISTINCT id_zlzk FROM public.ft_lzk_basis WHERE id_ft = v.id_ft) b
+    SELECT string_agg(x.id_zlzk, ', ' ORDER BY x.id_zlzk) AS idzlzk_ids
+    FROM (
+      SELECT DISTINCT zza.id_zlzk
+      FROM public.zft_zlzk_allocation zza
+      JOIN public.zvk zz ON zz.id = zza.zvk_row_id
+      WHERE zz.id_ft = v.id_ft
+
+      UNION
+
+      SELECT DISTINCT fbl.id_zlzk
+      FROM public.ft_lzk_basis fbl
+      WHERE fbl.id_ft = v.id_ft
+    ) x
   ) lzk_basis ON TRUE
 
   LEFT JOIN public.zvk zlive
@@ -5781,6 +6091,59 @@ const query = `
     return res.status(500).json({ success:false, error:e.message });
   }
 });
+
+
+// Проверка остатка на сервере обязательна даже при обходе интерфейса.
+async function getLzkInvoiceQtyRemaining_(db,ids,includeDetails=false){
+  return db.query(`
+    WITH used AS (
+      SELECT b.id_zlzk, COALESCE(SUM(b.qty),0)::numeric AS invoiced_qty,
+             COUNT(*) FILTER(WHERE b.qty IS NULL OR b.qty<=0)::int AS unknown_invoices
+      FROM public.ft_lzk_basis b
+      WHERE b.id_zlzk=ANY($1::text[])
+      GROUP BY b.id_zlzk
+    )
+    SELECT r.idzlzk AS id_zlzk,r.fact_qty AS approved_qty,
+           CASE WHEN $2::boolean AND lower(trim(COALESCE(r.pto_status,''))) IN ('согласован','согласовано')
+                THEN jsonb_build_object(
+                   'idlzk',r.idlzk,'object_name',r.object_name,
+                   'constructive_name',r.constructive_name,'group_name',r.group_name,
+                   'material_name',r.material_name,'unit',r.unit,'initiator',r.initiator,
+                   'request_date',to_char(r.request_date,'DD.MM.YYYY HH24:MI'),
+                   'pto_status',r.pto_status,'pto_date',to_char(r.pto_date,'DD.MM.YYYY HH24:MI'),
+                   'deadline',to_char(r.deadline,'DD.MM.YYYY'),
+                   'note',concat_ws(E'\n',NULLIF(r.note,''),(SELECT string_agg(
+                      to_char(h.created_at AT TIME ZONE 'Asia/Almaty','DD.MM.YYYY, HH24:MI') || ' · ' || h.author_login || ': ' || h.note,
+                      E'\n' ORDER BY h.id) FROM lzk.request_note_history h WHERE h.idzlzk=r.idzlzk)),
+                   'documents_url',r.documents_url)
+           END AS request_details,
+           COALESCE(u.invoiced_qty,0)::numeric AS invoiced_qty,
+           COALESCE(u.unknown_invoices,0)::int AS unknown_invoices,
+           pp.qty AS previous_qty, COALESCE(pp.amount,0)::numeric AS previous_amount,
+           CASE WHEN COALESCE(u.unknown_invoices,0)>0 OR (pp.qty IS NULL AND COALESCE(pp.amount,0)>0)
+                THEN NULL
+                ELSE ROUND(r.fact_qty-COALESCE(u.invoiced_qty,0)-COALESCE(pp.qty,0),6)
+           END AS invoice_remaining_qty
+    FROM lzk.requests r
+    LEFT JOIN used u ON u.id_zlzk=r.idzlzk
+    LEFT JOIN lzk.previous_payments pp ON pp.idzlzk=r.idzlzk
+    WHERE r.idzlzk=ANY($1::text[])
+  `,[ids,includeDetails]);
+}
+// Счета резервируют количество сразу при создании, даже до оплаты.
+// Проверка выполняется в той же транзакции, что INSERT ft_lzk_basis.
+async function validateLzkInvoiceBalances_(db, ids, quantities) {
+  const q=await getLzkInvoiceQtyRemaining_(db,ids);
+  const byId=new Map(q.rows.map(r=>[r.id_zlzk,r]));
+  for(const id of ids){
+    const r=byId.get(id), remaining=r?.invoice_remaining_qty;
+    if(remaining===null||remaining===undefined||Number(quantities.get(id))>Number(remaining)+1e-7){
+      const reason=Number(r?.unknown_invoices)>0?'у ранее созданного счёта отсутствует количество':
+        (r?.previous_qty==null&&Number(r?.previous_amount)>0?'неизвестно количество старой оплаты':'доступно '+(remaining??'неизвестно'));
+      const e=new Error(id+': превышение остатка для нового счёта ('+reason+')');e.httpStatus=409;throw e;
+    }
+  }
+}
 
 // =====================================================
 // SAVE FT (создать FT + авто ZFT + строка СИСТЕМА)
@@ -5853,12 +6216,37 @@ app.post("/save-ft", async (req, res) => {
       return res.status(400).json({ success:false, error:"Invalid or duplicate idzlzk_ids" });
     }
     let lzkAmountById=new Map();
+    const lzkQtyById=new Map();
+    const lzkPriceById=new Map();
+    const lzkEnteredAmountById=new Map();
     if(origin==='LZK'){
       if(!Array.isArray(idzlzk_amounts)||idzlzk_amounts.length!==lzkIds.length)return res.status(400).json({success:false,error:'ZLZK_AMOUNTS_REQUIRED'});
       for(const x of idzlzk_amounts){
-        const id=String(x?.id_zlzk||'').trim();const value=String(x?.amount??'').trim();
-        if(!/^\d+(?:\.\d{1,2})?$/.test(value)||!lzkIds.includes(id)||lzkAmountById.has(id)||Number(value)<=0)return res.status(400).json({success:false,error:'INVALID_ZLZK_AMOUNT'});
-        lzkAmountById.set(id,value);
+        const id=String(x?.id_zlzk||'').trim();
+        // Некоторые опубликованные Code.gs передают старый формат qty + amount,
+        // поэтому при отсутствии нового unit_price восстанавливаем цену из них.
+        let price=String(x?.unit_price??x?.price??'').trim().replace(',','.');
+        if(!price){
+          const oldQty=Number(String(x?.qty??'').replace(',','.'));
+          const oldAmount=Number(String(x?.amount??'').replace(',','.'));
+          if(!Number.isFinite(oldQty)||oldQty<=0||!Number.isFinite(oldAmount)||oldAmount<=0)
+            return res.status(400).json({success:false,error:'UNIT_PRICE_REQUIRED: '+id});
+          price=(oldAmount/oldQty).toFixed(5);
+        }
+        if(!lzkIds.includes(id)||lzkPriceById.has(id)||!/^\d{1,14}(?:\.\d{1,5})?$/.test(price)||Number(price)<=0)
+          return res.status(400).json({success:false,error:'INVALID_ZLZK_UNIT_PRICE: '+id});
+        const qtyText=String(x?.qty??'').trim().replace(',','.');
+        if(!/^\d{1,14}(?:\.\d{1,6})?$/.test(qtyText)||Number(qtyText)<=0)
+          return res.status(400).json({success:false,error:'INVALID_INVOICE_QTY: '+id});
+        lzkQtyById.set(id,qtyText);
+        lzkPriceById.set(id,price);
+        const entered=String(x?.amount??'').trim().replace(',','.');
+        if(entered){
+          const cents=Math.round(Number(entered)*100);
+          if(!/^\d+(?:\.\d{1,2})?$/.test(entered)||!Number.isSafeInteger(cents)||cents<=0)
+            return res.status(400).json({success:false,error:'INVALID_ZLZK_AMOUNT: '+id});
+          lzkEnteredAmountById.set(id,cents);
+        }
       }
     }
     if ((origin === "LZK" && lzkIds.length === 0) || (origin !== "LZK" && lzkIds.length > 0)) {
@@ -5900,10 +6288,18 @@ app.post("/save-ft", async (req, res) => {
       return res.status(400).json({ success:false, error:"sum_ft must be number" });
     }
 
-    if(origin==='LZK'){
-      const cents=lzkIds.reduce((sum,id)=>sum+Math.round(Number(lzkAmountById.get(id))*100),0);
-      if(cents!==Math.round(sumNum*100))return res.status(400).json({success:false,error:'FT_SUM_MISMATCH'});
+    // Ручной ввод: если оба признака «Да», счет создается только через ЛЗК.
+    if (origin === 'MANUAL') {
+      let rules;
+      try { rules = await ftZlzkRules(); }
+      catch (e) { return res.status(503).json({success:false,error:'Не удалось проверить справочники ЛЗК. Повторите отправку.'}); }
+      if (ftManualRequiresLzk_(rules, object, dds_article)) {
+        return res.status(409).json({success:false,error:FT_MANUAL_LZK_MESSAGE});
+      }
     }
+
+    // Сумма проверяется ниже, после загрузки СОГЛАСОВАННОГО количества
+    // и расчёта amount = fact_qty × unit_price внутри транзакции.
     await client.query("BEGIN");
 
     // Все выбранные ZLZK должны существовать; проверка внутри одной транзакции.
@@ -5918,6 +6314,40 @@ app.post("/save-ft", async (req, res) => {
         await client.query("ROLLBACK");
         return res.status(400).json({ success:false, error:"Unknown idzlzk", missing });
       }
+    }
+
+    if(origin==='LZK'){
+      // Сериализация конкурирующих попыток создать счета для тех же ZLZK.
+      for(const id of [...lzkIds].sort()){
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))',['ft-lzk:'+id]);
+      }
+      const approved=await client.query(`
+        SELECT idzlzk,fact_qty,pto_status FROM lzk.requests
+        WHERE idzlzk=ANY($1::text[]) ORDER BY idzlzk FOR UPDATE`,[lzkIds]);
+      if(approved.rows.length!==lzkIds.length||approved.rows.some(x=>
+        !['согласован','согласовано'].includes(String(x.pto_status||'').trim().toLowerCase())||Number(x.fact_qty)<=0))
+        throw new Error('Не все ЗЛЗК согласованы или количество не положительное');
+      for(const x of approved.rows){
+        const qty=Number(lzkQtyById.get(x.idzlzk));
+        if(!Number.isFinite(qty)||qty<=0||qty>Number(x.fact_qty)+1e-7)
+          throw new Error('Количество счёта должно быть больше нуля и не превышать согласованное по '+x.idzlzk);
+        const price=Number(lzkPriceById.get(x.idzlzk));
+        // Цена вручную: количество × цена. Сумма вручную: точные тиыны
+        // сохраняются, если цена совпадает с сумма / количество до 5 знаков.
+        // Это исключает расхождение на округлении цены, не отменяя проверку остатка.
+        const calculated=Math.round(qty*price*100);
+        const entered=lzkEnteredAmountById.get(x.idzlzk);
+        if(!Number.isSafeInteger(calculated)||calculated<=0)
+          throw new Error('INVALID_ZLZK_AMOUNT: '+x.idzlzk);
+        const reverseMatches=entered!==undefined&&Number((entered/100/qty).toFixed(5))===price;
+        if(entered!==undefined&&entered!==calculated&&!reverseMatches)
+          throw new Error('ZLZK_AMOUNT_PRICE_MISMATCH: '+x.idzlzk);
+        lzkAmountById.set(x.idzlzk,((reverseMatches?entered:calculated)/100).toFixed(2));
+      }
+      const expectedCents=lzkIds.reduce((s,id)=>s+Math.round(Number(lzkAmountById.get(id))*100),0);
+      if(expectedCents!==Math.round(Number(sum_ft)*100))
+        throw new Error('FT_SUM_MISMATCH_APPROVED_QTY_X_PRICE');
+      await validateLzkInvoiceBalances_(client,lzkIds,lzkQtyById);
     }
 
     // Первая проверка идемпотентности:
@@ -6003,8 +6433,8 @@ app.post("/save-ft", async (req, res) => {
     // Первоначальное основание FT (не фактическое распределение будущих ZFT).
     for (const id_zlzk of lzkIds) {
       await client.query(
-        `INSERT INTO public.ft_lzk_basis (id_ft, id_zlzk, amount) VALUES ($1, $2, $3)`,
-        [id_ft, id_zlzk, lzkAmountById.get(id_zlzk)]
+        `INSERT INTO public.ft_lzk_basis (id_ft, id_zlzk, amount, qty, unit_price) VALUES ($1, $2, $3, $4, $5)`,
+        [id_ft, id_zlzk, lzkAmountById.get(id_zlzk), lzkQtyById.get(id_zlzk), lzkPriceById.get(id_zlzk)]
       );
     }
 
@@ -6045,6 +6475,10 @@ app.post("/save-ft", async (req, res) => {
       [newZvk.rows[0].id, String(legal_entity).trim()]
     );
 
+    // Реквизиты каждого счёта остаются в public.ft, количество/цена/сумма — в
+    // public.ft_lzk_basis. НЕ перезаписываем lzk.supply: у одной ЗЛЗК могут быть
+    // разные поставщики и договоры. Панель читает счета через /lzk/ft-invoices.
+
     await client.query("COMMIT");
 
     return res.json({
@@ -6083,7 +6517,7 @@ app.post("/save-ft", async (req, res) => {
     }
 
     console.error("SAVE-FT ERROR:", e);
-    return res.status(500).json({
+    return res.status(e && e.httpStatus ? e.httpStatus : 500).json({
       success:false,
       error:e && e.message ? e.message : String(e)
     });
@@ -6099,6 +6533,257 @@ app.post("/save-ft", async (req, res) => {
 // =====================================================
 // Поиск заявок для FT BASIS. Требует действующую сессию.
 // Источник — те же IDZLZK, которые сервер проверяет при сохранении.
+
+
+// =====================================================
+// ZFT -> ZLZK: список одобренных ZLZK для выбора в карточке ZFT.
+// Доступные остатки считаются отдельно в количестве и деньгах.
+// Текущая редактируемая ZFT исключается из already allocated, чтобы её можно было менять.
+// =====================================================
+app.get('/zft-zlzk-options', async (req,res) => {
+  try {
+    const actor=await getAuthenticatedFtUser(req);
+    if(!actor)return res.status(401).json({success:false,error:'AUTH_REQUIRED'});
+    const rid=Number(req.query.zvk_row_id);
+    if(!Number.isSafeInteger(rid)||rid<=0)return res.status(400).json({success:false,error:'INVALID_ZVK_ROW_ID'});
+    const z=(await pool.query(`SELECT z.id_ft,f.input_name,f.object,f.source_type FROM public.zvk z JOIN public.ft f ON f.id_ft=z.id_ft WHERE z.id=$1`,[rid])).rows[0];
+    if(!z)return res.status(404).json({success:false,error:'ZFT_ROW_NOT_FOUND'});
+    const login=String(actor.login).trim().toLowerCase();
+    const canChange=login===String(z.input_name||'').trim().toLowerCase()||['s_zhasulan','k_ermek','a_zaitova'].includes(login);
+    if(!canChange)return res.status(403).json({success:false,error:'ZLZK_ONLY_FT_AUTHOR'});
+    const basis=(await pool.query(`SELECT id_zlzk,qty,amount FROM public.ft_lzk_basis WHERE id_ft=$1 ORDER BY id`,[z.id_ft])).rows;
+    const allocations=(await pool.query(`SELECT id_zlzk,qty,amount FROM public.zft_zlzk_allocation WHERE zvk_row_id=$1 ORDER BY id`,[rid])).rows;
+    const rows=(await pool.query(`SELECT idzlzk AS id_zlzk,object_name,material_name,unit,fact_qty AS approved_qty FROM lzk.requests WHERE (lower(trim(COALESCE(pto_status,''))) IN ('согласован','согласовано') AND trim(object_name)=trim($1)) OR idzlzk=ANY($2::text[]) ORDER BY idzlzk`,[z.object,[...new Set([...basis,...allocations].map(x=>x.id_zlzk))]])).rows;
+    const quantities=(await getSupplierPaymentQuantities_(pool,rows.map(x=>x.id_zlzk),rid)).rows;
+    const byId=new Map(quantities.map(x=>[x.id_zlzk,x]));
+    res.json({success:true,basis,allocations,rows:rows.map(x=>({...x,remaining_qty:byId.get(x.id_zlzk)?.supplier_remaining_qty??null}))});
+  }catch(e){res.status(500).json({success:false,error:e.message});}
+});
+
+app.get('/zft-zlzk-allocation', async (req,res) => {
+  try {
+    const actor = await getAuthenticatedFtUserOrLogin(req, req.query.login);
+    if (!actor) return res.status(401).json({success:false,error:'AUTH_REQUIRED'});
+    const rowId=Number(req.query.zvk_row_id||0);
+    if(!rowId)return res.status(400).json({success:false,error:'INVALID_ZVK_ROW_ID'});
+    const q=await pool.query(`SELECT id,id_zlzk,qty,amount,created_by,created_at,updated_at FROM public.zft_zlzk_allocation WHERE zvk_row_id=$1 ORDER BY id`,[rowId]);
+    return res.json({success:true,rows:q.rows});
+  }catch(e){return res.status(500).json({success:false,error:e.message});}
+});
+
+app.post('/zft-zlzk-allocation/save', (req,res) => res.status(409).json({success:false,error:'Распределение сохраняется вместе с заявкой через /zvk-save'}));
+
+async function saveZftAllocationAtomic(db, req, ft, rid, flag, toPay) {
+  // В ЗФТ сохраняется только сумма платежа. Старые исторические
+  // распределения не удаляем и не перезаписываем.
+  return;
+}
+
+// =====================================================
+// ЛЗК: сумма закупки, оплачено по FT/ZFT, выставленные счета, остаток.
+// Оплаты частичных ZFT распределяются ПРОПОРЦИОНАЛЬНО суммам FT BASIS.
+// Не считать начисления оплатой: статус должен быть is_paid='Да'.
+// =====================================================
+
+async function getLzkBalancesWithPrevious_(db, ids) {
+    return db.query(`
+      WITH requested AS (SELECT unnest($1::text[]) AS id_zlzk),
+      costs AS (
+        SELECT
+          r.idzlzk AS id_zlzk,
+          MAX(COALESCE(r.fact_qty,0))::numeric AS approved_qty,
+          (
+            MAX(COALESCE(r.fact_qty,0)) *
+            MAX(COALESCE(lim.price_without_vat,0))
+          )::numeric AS purchase_total
+        FROM lzk.requests r
+        LEFT JOIN lzk.limits lim ON lim.idlzk = r.idlzk
+        WHERE r.idzlzk=ANY($1::text[])
+        GROUP BY r.idzlzk
+      ),
+      real_alloc AS (
+        SELECT
+          a.id_zlzk,
+          SUM(CASE WHEN p.is_paid='Да' THEN a.qty ELSE 0 END)::numeric AS paid_qty,
+          SUM(CASE WHEN p.is_paid='Да' THEN a.amount ELSE 0 END)::numeric AS paid,
+          SUM(
+            CASE WHEN COALESCE(p.is_paid,'')<>'Да'
+                   AND COALESCE(z.request_flag,'')='Да'
+              THEN a.qty
+              ELSE 0
+            END
+          )::numeric AS pending_qty,
+          SUM(
+            CASE WHEN COALESCE(p.is_paid,'')<>'Да'
+                   AND COALESCE(z.request_flag,'')='Да'
+              THEN a.amount
+              ELSE 0
+            END
+          )::numeric AS pending
+        FROM public.zft_zlzk_allocation a
+        JOIN public.zvk z ON z.id=a.zvk_row_id
+        LEFT JOIN public.zvk_pay p ON p.zvk_row_id=z.id
+        WHERE a.id_zlzk=ANY($1::text[])
+          AND COALESCE(z.request_flag,'')<>'Обнуление'
+          AND COALESCE(p.registry_flag,'')<>'Обнуление'
+        GROUP BY a.id_zlzk
+      ),
+      basis AS (
+        SELECT b.id_ft,b.id_zlzk,COALESCE(b.amount,0)::numeric AS amount,NULLIF(f.sum_ft,0)::numeric AS ft_total
+        FROM public.ft_lzk_basis b JOIN public.ft f ON f.id_ft=b.id_ft
+        WHERE b.id_zlzk=ANY($1::text[])
+          AND NOT EXISTS (SELECT 1 FROM public.zft_zlzk_allocation a WHERE a.id_zlzk=b.id_zlzk)
+      ),
+      zft_current AS (
+        SELECT DISTINCT ON (z.id_ft,z.id_zvk) z.id_ft,z.id_zvk,z.to_pay,z.request_flag,z.id AS row_id,p.is_paid,p.registry_flag
+        FROM public.zvk z LEFT JOIN public.zvk_pay p ON p.zvk_row_id=z.id
+        ORDER BY z.id_ft,z.id_zvk,z.zvk_date DESC NULLS LAST,z.id DESC
+      ),
+      paid_ft AS (
+        SELECT id_ft,SUM(GREATEST(COALESCE(to_pay,0),0))::numeric AS paid_total
+        FROM zft_current WHERE is_paid='Да' AND COALESCE(request_flag,'')<>'Обнуление' AND COALESCE(registry_flag,'')<>'Обнуление'
+        GROUP BY id_ft
+      ),
+      legacy AS (
+        SELECT b.id_zlzk,SUM(b.amount)::numeric AS invoiced,
+               SUM(b.amount*LEAST(COALESCE(p.paid_total,0),COALESCE(b.ft_total,0))/b.ft_total) FILTER(WHERE b.ft_total>0)::numeric AS paid
+        FROM basis b LEFT JOIN paid_ft p ON p.id_ft=b.id_ft GROUP BY b.id_zlzk
+      )
+      SELECT r.id_zlzk,
+             COALESCE(c.approved_qty,0)::numeric AS approved_qty,
+             COALESCE(c.purchase_total,0)::numeric AS purchase_total,
+             CASE WHEN ra.id_zlzk IS NOT NULL THEN 0 ELSE COALESCE(l.invoiced,0) END::numeric AS invoiced,
+             COALESCE(pp.amount,0)::numeric AS paid_previous,
+             ROUND(COALESCE(ra.paid,l.paid,0),2)::numeric AS paid,
+             ROUND(COALESCE(ra.pending,0),2)::numeric AS pending,
+             COALESCE(ra.paid_qty,0)::numeric AS paid_qty,
+             COALESCE(ra.pending_qty,0)::numeric AS pending_qty,
+             GREATEST(COALESCE(c.approved_qty,0)-COALESCE(ra.paid_qty,0)-COALESCE(ra.pending_qty,0),0)::numeric AS remaining_qty,
+             ROUND(COALESCE(c.purchase_total,0)-COALESCE(pp.amount,0)-COALESCE(ra.paid,l.paid,0)-COALESCE(ra.pending,0),2)::numeric AS balance,
+             ROUND(GREATEST(COALESCE(c.purchase_total,0)-COALESCE(pp.amount,0)-CASE WHEN ra.id_zlzk IS NOT NULL THEN COALESCE(ra.paid,0)+COALESCE(ra.pending,0) ELSE COALESCE(l.invoiced,0) END,0),2)::numeric AS available_to_invoice,
+             (c.id_zlzk IS NOT NULL) AS has_purchase_cost,
+             CASE WHEN ra.id_zlzk IS NOT NULL THEN 'zft_zlzk_allocation' ELSE 'legacy_ft_basis' END AS allocation_mode
+      FROM requested r
+      LEFT JOIN costs c ON c.id_zlzk=r.id_zlzk
+      LEFT JOIN real_alloc ra ON ra.id_zlzk=r.id_zlzk
+      LEFT JOIN legacy l ON l.id_zlzk=r.id_zlzk
+      LEFT JOIN lzk.previous_payments pp ON pp.idzlzk=r.id_zlzk
+      ORDER BY r.id_zlzk`,[ids]);
+}
+app.post('/lzk/previous-payment', async (req,res) => {
+  try {
+    const actor=await getAuthenticatedFtUser(req);
+    if(!actor) return res.status(401).json({success:false,error:'AUTH_REQUIRED'});
+    if(!['z_karlygash','r_gulnur'].includes(String(actor.login).trim().toLowerCase())) return res.status(403).json({success:false,error:'ACCESS_DENIED'});
+    const id=String(req.body?.idzlzk||'').trim().toUpperCase();
+    const isQty=req.body?.qty !== undefined;
+    const field=isQty?'qty':'amount';
+    const raw=String(req.body?.[field]??'').trim().replace(',','.');
+    const valid=isQty?/^\d{1,14}(\.\d{1,6})?$/:/^\d{1,16}(\.\d{1,2})?$/;
+    if(!/^ZLZK\d+$/.test(id)||!valid.test(raw)) return res.status(400).json({success:false,error:'Некорректное значение'});
+    const q=await pool.query(`INSERT INTO lzk.previous_payments(idzlzk,amount,qty,updated_by)
+      SELECT $1,${isQty?'0':'$2::numeric'},${isQty?'$2::numeric':'NULL::numeric'},$3 WHERE EXISTS(SELECT 1 FROM lzk.requests WHERE idzlzk=$1)
+      ON CONFLICT(idzlzk) DO UPDATE SET ${field}=EXCLUDED.${field},updated_by=EXCLUDED.updated_by,updated_at=now() RETURNING idzlzk`,[id,raw,actor.login]);
+    if(!q.rowCount) return res.status(404).json({success:false,error:'ZLZK_NOT_FOUND'});
+    res.json({success:true});
+  }catch(e){console.error('previous-payment',e);res.status(500).json({success:false,error:e.message});}
+});
+// Quantities for supplier panel: explicit ZFT allocations take precedence per ZFT.
+// A historical zero qty with a positive amount means quantity was not recorded.
+// FT basis without explicit allocation: proportion of invoice quantity, not physical receipt.
+async function getSupplierPaymentQuantities_(db, ids, excludeRow = 0) {
+  return db.query(`
+    WITH requested AS (SELECT DISTINCT unnest($1::text[]) AS id_zlzk),
+    current_zft AS (
+      SELECT DISTINCT ON (z.id_ft,z.id_zvk) z.id,z.id_ft,z.id_zvk,z.to_pay,z.request_flag,
+             p.is_paid,p.registry_flag
+      FROM public.zvk z LEFT JOIN public.zvk_pay p ON p.zvk_row_id=z.id
+      ORDER BY z.id_ft,z.id_zvk,z.zvk_date DESC NULLS LAST,z.id DESC
+    ), active_zft AS (
+      SELECT *, CASE WHEN is_paid='Да' THEN 'paid' ELSE 'pending' END AS state
+      FROM current_zft
+      WHERE COALESCE(request_flag,'')<>'Обнуление'
+        AND COALESCE(registry_flag,'')<>'Обнуление'
+        AND id<>$2 AND COALESCE(to_pay,0)>0
+        AND (is_paid='Да' OR request_flag='Да')
+    ), pieces AS (
+      SELECT a.id_zlzk,z.state,
+        CASE WHEN a.qty>0 THEN a.qty ELSE NULL END AS qty
+      FROM active_zft z JOIN public.zft_zlzk_allocation a ON a.zvk_row_id=z.id
+      WHERE a.id_zlzk=ANY($1::text[]) AND a.amount>0
+      UNION ALL
+      SELECT b.id_zlzk,z.state,
+        CASE WHEN b.qty>0 AND f.sum_ft>0
+          THEN b.qty*z.to_pay/f.sum_ft ELSE NULL END AS qty
+      FROM active_zft z JOIN public.ft f ON f.id_ft=z.id_ft
+      JOIN public.ft_lzk_basis b ON b.id_ft=z.id_ft
+      WHERE b.id_zlzk=ANY($1::text[])
+        AND NOT EXISTS (SELECT 1 FROM public.zft_zlzk_allocation a WHERE a.zvk_row_id=z.id)
+    ), agg AS (
+      SELECT id_zlzk,
+        CASE WHEN COUNT(*) FILTER (WHERE state='paid' AND qty IS NULL)>0 THEN NULL
+          ELSE COALESCE(SUM(qty) FILTER (WHERE state='paid'),0) END AS paid_qty,
+        CASE WHEN COUNT(*) FILTER (WHERE state='pending' AND qty IS NULL)>0 THEN NULL
+          ELSE COALESCE(SUM(qty) FILTER (WHERE state='pending'),0) END AS pending_qty
+      FROM pieces GROUP BY id_zlzk
+    )
+    SELECT r.id_zlzk,
+      CASE WHEN a.id_zlzk IS NULL THEN 0 ELSE ROUND(a.paid_qty,6) END AS supplier_paid_qty,
+      CASE WHEN a.id_zlzk IS NULL THEN 0 ELSE ROUND(a.pending_qty,6) END AS supplier_pending_qty,
+      CASE WHEN pp.qty IS NOT NULL THEN pp.qty WHEN COALESCE(pp.amount,0)=0 THEN 0 ELSE NULL END AS supplier_previous_qty,
+      CASE WHEN req.idzlzk IS NULL THEN NULL
+        WHEN a.id_zlzk IS NULL THEN ROUND(req.fact_qty-COALESCE(pp.qty,0),6)
+        ELSE ROUND(req.fact_qty-COALESCE(pp.qty,0)-a.paid_qty-a.pending_qty,6) END AS supplier_remaining_qty
+    FROM requested r LEFT JOIN lzk.requests req ON req.idzlzk=r.id_zlzk
+    LEFT JOIN agg a ON a.id_zlzk=r.id_zlzk
+    LEFT JOIN lzk.previous_payments pp ON pp.idzlzk=r.id_zlzk
+  `,[ids,excludeRow]);
+}
+
+// Все счета ФТ по одной ЗЛЗК — не перезаписываем поставщика вторым счётом.
+app.get('/lzk/ft-invoices',async(req,res)=>{
+ try{
+  const actor=await getAuthenticatedFtUser(req);
+  if(!actor)return res.status(401).json({success:false,error:'AUTH_REQUIRED'});
+  const ids=String(req.query.ids||'').split(',').map(x=>x.trim().toUpperCase()).filter(Boolean);
+  if(!ids.length||ids.length>100||ids.some(x=>!/^ZLZK\d+$/.test(x)))
+    return res.status(400).json({success:false,error:'INVALID_ZLZK_IDS'});
+  const q=await pool.query(`
+    SELECT b.id_zlzk,b.id_ft,b.qty,b.unit_price,b.amount,
+           f.contractor AS contractor,
+           NULLIF(BTRIM(f.contractor), '') AS supplier_name,
+           f.contract_no AS contract_details,
+           f.invoice_no,f.invoice_date,f.invoice_pdf,f.input_date
+    FROM public.ft_lzk_basis b JOIN public.ft f ON f.id_ft=b.id_ft
+    WHERE b.id_zlzk=ANY($1::text[])
+    ORDER BY f.input_date DESC NULLS LAST,b.id DESC
+  `,[ids]);
+  // Денежные поля Панели снабженца доступны только Карлыгаш.
+  const canSeeMoney=String(actor.login||'').trim().toLowerCase()==='z_karlygash';
+  res.json({success:true,rows:q.rows.map(x=>canSeeMoney?x:{...x,unit_price:null,amount:null})});
+ }catch(e){console.error('lzk/ft-invoices',e);res.status(500).json({success:false,error:e.message});}
+});
+
+app.get('/ft-lzk-balances', async (req,res) => {
+  try {
+    const actor = await getAuthenticatedFtUser(req);
+    if (!actor) return res.status(401).json({success:false,error:'AUTH_REQUIRED'});
+    const ids = String(req.query.ids||'').split(',').map(x=>x.trim().toUpperCase()).filter(Boolean);
+    if (!ids.length || ids.length>100 || ids.some(x=>!/^ZLZK\d+$/i.test(x))) {
+      return res.status(400).json({success:false,error:'INVALID_ZLZK_IDS'});
+    }
+    const q = await getLzkBalancesWithPrevious_(pool, ids);
+    const quantities=await getSupplierPaymentQuantities_(pool,ids);
+    const invoiceRemaining=await getLzkInvoiceQtyRemaining_(pool,ids,true);
+    const invoicesById=new Map(invoiceRemaining.rows.map(r=>[r.id_zlzk,r]));
+    const qtyById=new Map(quantities.rows.map(r=>[r.id_zlzk,r]));
+    res.json({success:true,rows:q.rows.map(r=>({...r,...qtyById.get(r.id_zlzk),...invoicesById.get(r.id_zlzk)})),allocation_mode:'zft_zlzk_with_legacy_ft_basis_fallback'});
+  } catch(e) {
+    console.error('ft-lzk-balances error',e);
+    res.status(500).json({success:false,error:e.message});
+  }
+});
+
 app.get('/ft-lzk-basis/candidates', async (req,res) => {
   try {
     const actor = await getAuthenticatedFtUser(req);
@@ -6106,7 +6791,7 @@ app.get('/ft-lzk-basis/candidates', async (req,res) => {
     const search = String(req.query.q || '').trim().slice(0,150);
     const pattern = '%' + search + '%';
     const data = await pool.query(`
-      SELECT r.idzlzk, r.object_name, r.material_name,
+      SELECT r.idzlzk, r.object_name, r.material_name, r.fact_qty AS approved_qty,
              COALESCE((SELECT MAX(s.supplier_name) FROM lzk.supply s WHERE s.idzlzk=r.idzlzk),'') AS supplier_name
       FROM lzk.requests r
       WHERE r.idzlzk ILIKE $1
@@ -6141,7 +6826,7 @@ app.get("/ft-lzk-basis", async (req, res) => {
     if (!privileged && actorLogin !== owner) return res.status(403).json({success:false,error:'NO_VIEW_RIGHTS'});
 
     const basis = await pool.query(
-      `SELECT id_zlzk, amount, created_at
+      `SELECT id_zlzk, qty, amount, unit_price, created_at
        FROM public.ft_lzk_basis WHERE id_ft=$1 ORDER BY id`, [idFt]
     );
     const history = await pool.query(
@@ -6160,124 +6845,58 @@ app.get("/ft-lzk-basis", async (req, res) => {
 // { id_ft:"FT50", idzlzk_ids:["ZLZK101","ZLZK102"] } + Authorization: Bearer <token>
 // Передаётся ПОЛНЫЙ итоговый список; пустой список удаляет все связи.
 app.post("/ft-lzk-basis/update", async (req, res) => {
-  const idFt = String(req.body?.id_ft || "").trim();
-  const rawIds = req.body?.idzlzk_ids;
-  if (!idFt || !Array.isArray(rawIds)) {
-    return res.status(400).json({success:false, error:"id_ft, idzlzk_ids required"});
-  }
-  if (rawIds.length > 500 || rawIds.some(v => typeof v !== "string")) {
-    return res.status(400).json({success:false, error:"INVALID_ZLZK_LIST"});
-  }
-  const ids = rawIds.map(x => x.trim());
-  if (ids.some(x => !x || x.length > 120) || new Set(ids).size !== ids.length) {
-    return res.status(400).json({success:false, error:"EMPTY_OR_DUPLICATE_ZLZK"});
-  }
-
-  const amounts=req.body?.idzlzk_amounts;
-  if(!Array.isArray(amounts)||amounts.length!==ids.length)return res.status(400).json({success:false,error:'ZLZK_AMOUNTS_REQUIRED'});
-  const amountById=new Map();
-  for(const row of amounts){
-    const id=String(row?.id_zlzk||'').trim(), amount=String(row?.amount??'').trim();
-    if(!ids.includes(id)||amountById.has(id)||!/^\d+(?:\.\d{1,2})?$/.test(amount)||Number(amount)<=0)return res.status(400).json({success:false,error:'INVALID_ZLZK_AMOUNT'});
-    amountById.set(id,amount);
-  }
-  const totalCents=ids.reduce((acc,id)=>acc+Math.round(Number(amountById.get(id))*100),0);
-  if(!Number.isSafeInteger(totalCents)||totalCents<=0)return res.status(400).json({success:false,error:'INVALID_FT_TOTAL'});
-  const client = await pool.connect();
-  try {
-    const actor = await getAuthenticatedFtUser(req, client);
-    if (!actor) return res.status(401).json({success:false, error:'AUTH_REQUIRED'});
-    const login = String(actor.login).trim().toLowerCase();
-    await client.query("BEGIN");
-    const ftResult = await client.query(
-      `SELECT id_ft, input_name FROM public.ft WHERE id_ft=$1 FOR UPDATE`, [idFt]
-    );
-    if (!ftResult.rowCount) {
-      await client.query("ROLLBACK");
-      return res.status(404).json({success:false, error:"FT_NOT_FOUND"});
+  const client=await pool.connect();
+  try{
+    const actor=await getAuthenticatedFtUser(req,client);
+    if(!actor)return res.status(401).json({success:false,error:'AUTH_REQUIRED'});
+    const idFt=String(req.body?.id_ft||'').trim();
+    if(!/^FT\d+$/.test(idFt))return res.status(400).json({success:false,error:'INVALID_FT'});
+    const submitted=req.body?.idzlzk_prices;
+    if(!Array.isArray(submitted)||!submitted.length||submitted.length>200)
+      return res.status(400).json({success:false,error:'UNIT_PRICES_REQUIRED'});
+    const prices=new Map();
+    for(const x of submitted){
+      const id=String(x?.id_zlzk||'').trim().toUpperCase();
+      const price=String(x?.unit_price??'').trim().replace(',','.');
+      if(!/^ZLZK\d+$/.test(id)||prices.has(id)||!/^\d{1,14}(?:\.\d{1,5})?$/.test(price)||Number(price)<=0)
+        return res.status(400).json({success:false,error:'INVALID_PRICE_OR_ID'});
+      prices.set(id,price);
     }
-
-    // Никто, включая администратора, не может менять чужой FT BASIS.
-    // Сравнение именно с создателем счета, а не с именем заявителя ZFT.
-    const owner = String(ftResult.rows[0].input_name || "").trim().toLowerCase();
-    if (owner !== login) {
-      await client.query("ROLLBACK");
-      return res.status(403).json({success:false, error:"ONLY_FT_CREATOR_CAN_EDIT_BASIS"});
+    await client.query('BEGIN');
+    const ft=(await client.query('SELECT * FROM public.ft WHERE id_ft=$1 FOR UPDATE',[idFt])).rows[0];
+    if(!ft){await client.query('ROLLBACK');return res.status(404).json({success:false,error:'FT_NOT_FOUND'});}
+    const login=String(actor.login).trim().toLowerCase();
+    if(login!==String(ft.input_name||'').trim().toLowerCase()){
+      await client.query('ROLLBACK');return res.status(403).json({success:false,error:'ONLY_FT_CREATOR_CAN_EDIT_BASIS'});
     }
-
-    if (ids.length) {
-      const found = await client.query(
-        `SELECT DISTINCT idzlzk FROM lzk.requests WHERE idzlzk=ANY($1::text[])`, [ids]
-      );
-      const known = new Set(found.rows.map(r => String(r.idzlzk)));
-      const missing = ids.filter(x => !known.has(x));
-      if (missing.length) {
-        await client.query("ROLLBACK");
-        return res.status(400).json({success:false, error:"UNKNOWN_ZLZK", missing});
-      }
+    const basis=(await client.query('SELECT * FROM public.ft_lzk_basis WHERE id_ft=$1 ORDER BY id FOR UPDATE',[idFt])).rows;
+    if(basis.length!==prices.size||basis.some(x=>!prices.has(x.id_zlzk))){
+      await client.query('ROLLBACK');return res.status(409).json({success:false,error:'BASIS_IDS_ARE_FIXED'});
     }
-
-    const current = await client.query(
-      `SELECT id_zlzk, amount FROM public.ft_lzk_basis WHERE id_ft=$1 FOR UPDATE`, [idFt]
-    );
-    const old = new Set(current.rows.map(r => String(r.id_zlzk)));
-    const oldAmounts=new Map(current.rows.map(r=>[String(r.id_zlzk),r.amount]));
-    const desired = new Set(ids);
-    const remove = [...old].filter(x => !desired.has(x));
-    const add = ids.filter(x => !old.has(x));
-    const changed = ids.filter(x=>old.has(x)&&Math.round(Number(oldAmounts.get(x))*100)!==Math.round(Number(amountById.get(x))*100));
-    // Не сокращать сумму FT ниже уже распределённой суммы по ZFT.
-    const allocated=await client.query(`
-      SELECT COALESCE(SUM(GREATEST(COALESCE(v.to_pay,0),0)),0) AS total
-      FROM (SELECT DISTINCT ON (id_zvk) id_zvk,to_pay FROM public.zvk
-            WHERE id_ft=$1 ORDER BY id_zvk,zvk_date DESC NULLS LAST,id DESC) v`,[idFt]);
-    if(Math.round(Number(allocated.rows[0].total)*100)>totalCents){
-      await client.query('ROLLBACK');
-      return res.status(409).json({success:false,error:'FT_TOTAL_BELOW_ZFT_ALLOCATIONS'});
+    let totalCents=0;
+    for(const x of basis){
+      // Историческое количество, зафиксированное при выставлении счёта,
+      // никогда не заменяем актуальным количеством заявки автоматически.
+      if(x.qty==null||Number(x.qty)<=0)throw new Error('У старого основания '+x.id_zlzk+' нет сохранённого количества');
+      const newAmount=Math.round(Number(x.qty)*Number(prices.get(x.id_zlzk))*100)/100;
+      if(!Number.isSafeInteger(Math.round(newAmount*100))||newAmount<=0)throw new Error('INVALID_AMOUNT');
+      totalCents+=Math.round(newAmount*100);
+      if(Math.round(Number(x.amount||0)*100)!==Math.round(newAmount*100))
+        await client.query(`INSERT INTO public.ft_lzk_basis_history (id_ft,id_zlzk,action,changed_by,old_amount,new_amount)
+          VALUES($1,$2,'AMOUNT_CHANGE',$3,$4,$5)`,[idFt,x.id_zlzk,login,x.amount,newAmount]);
+      await client.query(`UPDATE public.ft_lzk_basis SET unit_price=$3, amount=$4 WHERE id_ft=$1 AND id_zlzk=$2`,
+        [idFt,x.id_zlzk,prices.get(x.id_zlzk),newAmount]);
     }
-
-    if (remove.length) {
-      await client.query(
-        `DELETE FROM public.ft_lzk_basis WHERE id_ft=$1 AND id_zlzk=ANY($2::text[])`,
-        [idFt, remove]
-      );
+    const allocated=(await client.query(`SELECT COALESCE(SUM(COALESCE(z.to_pay,0)),0) AS used
+      FROM public.zvk z WHERE z.id_ft=$1 AND z.request_flag='Да'`,[idFt])).rows[0];
+    if(totalCents<Math.round(Number(allocated.used||0)*100)){
+      await client.query('ROLLBACK');return res.status(409).json({success:false,error:'FT_TOTAL_BELOW_ZFT_ALLOCATIONS'});
     }
-    for (const id of add) {
-      await client.query(
-        `INSERT INTO public.ft_lzk_basis (id_ft, id_zlzk, amount) VALUES ($1,$2,$3)`, [idFt, id, amountById.get(id)]
-      );
-    }
-    for(const id of changed){await client.query(`UPDATE public.ft_lzk_basis SET amount=$3 WHERE id_ft=$1 AND id_zlzk=$2`,[idFt,id,amountById.get(id)]);}
-    for (const id of remove) {
-      await client.query(
-        `INSERT INTO public.ft_lzk_basis_history (id_ft, id_zlzk, action, changed_by, old_amount)
-         VALUES ($1,$2,'REMOVE',$3,$4)`, [idFt, id, login, oldAmounts.get(id)]
-      );
-    }
-    for (const id of add) {
-      await client.query(
-        `INSERT INTO public.ft_lzk_basis_history (id_ft, id_zlzk, action, changed_by, new_amount)
-         VALUES ($1,$2,'ADD',$3,$4)`, [idFt, id, login, amountById.get(id)]
-      );
-    }
-    for(const id of changed){await client.query(`INSERT INTO public.ft_lzk_basis_history (id_ft,id_zlzk,action,changed_by,old_amount,new_amount) VALUES ($1,$2,'AMOUNT_CHANGE',$3,$4,$5)`,[idFt,id,login,oldAmounts.get(id),amountById.get(id)]);}
-    await client.query(`UPDATE public.ft SET sum_ft=$2 WHERE id_ft=$1`,[idFt,(totalCents/100).toFixed(2)]);
-    // Если к обычному FT впервые добавили основание, он становится LZK.
-    // При удалении всех связей статус LZK не сбрасываем автоматически:
-    // это сохраняет факт происхождения для аудита.
-    if (ids.length) {
-      await client.query(`UPDATE public.ft SET source_type='LZK' WHERE id_ft=$1`, [idFt]);
-    }
-
-    await client.query("COMMIT");
-    return res.json({success:true, id_ft:idFt, idzlzk_ids:ids, added:add, removed:remove, sum_ft:(totalCents/100).toFixed(2)});
-  } catch (e) {
-    try { await client.query("ROLLBACK"); } catch (_) {}
-    console.error("UPDATE FT-LZK-BASIS ERROR:", e);
-    return res.status(500).json({success:false, error:"INTERNAL_ERROR"});
-  } finally {
-    client.release();
-  }
+    await client.query('UPDATE public.ft SET sum_ft=$2 WHERE id_ft=$1',[idFt,totalCents/100]);
+    await client.query('COMMIT');
+    return res.json({success:true,id_ft:idFt,sum_ft:(totalCents/100).toFixed(2)});
+  }catch(e){try{await client.query('ROLLBACK')}catch(_){}console.error('FT BASIS PRICE UPDATE',e);return res.status(500).json({success:false,error:e.message})}
+  finally{client.release()}
 });
 
 // =====================================================
@@ -7085,6 +7704,14 @@ app.post("/change-password", async (req, res) => {
       WHERE id = $2
     `, [newPass, user.id]);
 
+    // Revoke every previously issued session for this user after password change.
+    await pool.query(`
+      DELETE FROM public.app_sessions
+      WHERE lower(trim(user_login)) = (
+        SELECT lower(trim(login)) FROM public.users WHERE id = $1
+      )
+    `, [user.id]);
+
     res.json({ success: true });
 
   } catch (e) {
@@ -7228,9 +7855,6 @@ app.get("/request-card", async (req, res) => {
         acc_zhas_time,
         acc_zhas_comment,
 
-        acc_shevchenko_status,
-        acc_shevchenko_time,
-        acc_shevchenko_comment,
 
         acc_marat_status,
         acc_marat_time,
@@ -7280,6 +7904,11 @@ app.get("/request-card", async (req, res) => {
           ''
         ) AS money_type,
         COALESCE(NULLIF(i.idlzk, ''), cur.idlzk, '') AS idlzk,
+        COALESCE(i.idzlzk, (
+            SELECT string_agg(DISTINCT a.id_zlzk, ', ' ORDER BY a.id_zlzk)
+            FROM public.zft_zlzk_allocation a
+            WHERE a.zvk_row_id = i.zvk_row_id
+          ), '') AS idzlzk,
         COALESCE(cur.to_pay, i.to_pay) AS to_pay,
         COALESCE(cur.esk_return, i.esk_return, false) AS esk_return,
         COALESCE(cur.return_amount, 0) AS return_amount,
@@ -7381,13 +8010,6 @@ z_karlygash: {
         commentCol: "acc_zaitova_comment"
       },
 
-      v_shevchenko: {
-        title: "Шевченко Владимир",
-        nameCol: "acc_shevchenko_name",
-        statusCol: "acc_shevchenko_status",
-        timeCol: "acc_shevchenko_time",
-        commentCol: "acc_shevchenko_comment"
-      },
 
       k_marat: {
         title: "Койлибаев Марат",
@@ -7461,7 +8083,6 @@ z_karlygash: {
         acc_zhas_status,
         acc_zaitova_status,
 
-        acc_shevchenko_status,
         acc_marat_status,
         acc_ermek_status,
         approve_ermek_status
@@ -7628,11 +8249,10 @@ z_karlygash: {
      * Этапность:
      * 1) Карлыгаш — если Статья ДДС требует её согласования.
      * 2) Затем либо Жасулан (обычные ЮрЛицо), либо Алия (Сервис НС).
-     * 3) Шевченко.
-     * 4) Марат.
+     * 3) Марат.
      *
      * Ермек — исключение:
-     * action="agree", "reject_agree" и "approve" не ждут Шевченко/Марата.
+     * action="agree", "reject_agree" и "approve" не ждут Марата.
      */
 
     const karlygashDone =
@@ -7643,8 +8263,6 @@ z_karlygash: {
       ? String(head.acc_zaitova_status || "").trim() === "Согласовано"
       : String(head.acc_zhasulan_status || "").trim() === "Согласовано";
 
-    const shevchenkoDone =
-      String(head.acc_shevchenko_status || "").trim() === "Согласовано";
 
     const maratDone =
       String(head.acc_marat_status || "").trim() === "Согласовано";
@@ -7666,30 +8284,16 @@ z_karlygash: {
       throw new Error("Сначала должна согласовать Жаркымбаева Карлыгаш");
     }
 
-    // Шевченко ждёт Карлыгаш + Жасулана/Алию.
-    if (
-      (action === "agree" || action === "reject_agree") &&
-      login === "v_shevchenko" &&
-      (!karlygashDone || !secondStageDone)
-    ) {
-      throw new Error(
-        isServiceNs
-          ? "Сначала должна согласовать Заитова Алия"
-          : "Сначала должен согласовать Сулейменов Жасулан"
-      );
-    }
-
-    // Марат ждёт Шевченко.
-    if (
-      (action === "agree" || action === "reject_agree") &&
-      login === "k_marat" &&
-      !shevchenkoDone
-    ) {
-      throw new Error("Сначала должен согласовать Шевченко Владимир");
+    // Марат ждёт Карлыгаш (если требуется) и Жасулана/Алию.
+    if ((action === "agree" || action === "reject_agree") && login === "k_marat") {
+      if (!karlygashDone) throw new Error("Сначала должна согласовать Жаркымбаева Карлыгаш");
+      if (!secondStageDone) throw new Error(isServiceNs
+        ? "Сначала должна согласовать Заитова Алия"
+        : "Сначала должен согласовать Сулейменов Жасулан");
     }
 
     // Ермек может согласовать сразу.
-    // Для action="agree" / "reject_agree" он не ждёт ни Шевченко, ни Марата.
+    // Для action="agree" / "reject_agree" он не ждёт Марата.
     // Финальное утверждение action="approve" также доступно сразу.
 
     const isReject =
@@ -7753,7 +8357,7 @@ z_karlygash: {
         (isServiceNs && login === "a_zaitova")
       )
     ) {
-      const nextUsers = ["v_shevchenko"];
+      const nextUsers = ["k_marat"];
 
       for (const nextLogin of nextUsers) {
         await client.query(`
@@ -7834,19 +8438,6 @@ z_karlygash: {
       }
     }
 
-    // После Шевченко уведомляем Марата.
-    if (login === "v_shevchenko" && action === "agree") {
-      await client.query(`
-        INSERT INTO public.notifications
-          (user_login, type, title, message, entity_id, entity_page, is_read, created_at)
-        VALUES
-          ('k_marat', 'request', $1, $2, $3, 'request_card', false, NOW())
-      `, [
-        `Заявка №${head.request_no} ожидает согласования Марата`,
-        `Шевченко Владимир согласовал заявку. Сумма: ${Number(head.total_amount || 0).toLocaleString("ru-RU")} ₸`,
-        requestId
-      ]);
-    }
 
     // После Марата уведомляем Ермека о его этапе согласования.
     if (login === "k_marat" && action === "agree") {
@@ -8365,7 +8956,7 @@ app.post("/request-items-paid-bulk", async (req, res) => {
       throw new Error("Не все выбранные строки найдены в заявке");
     }
 
-    const ZHASULAN_DIVISIONS = new Set(["СК Жилой дом", "Smart Estate", "Sapa asphalt"]);
+    const ZHASULAN_DIVISIONS = new Set(["СК Жилой дом", "ИП КСС", "Smart Estate", "Sapa asphalt"]);
     const DELEGATED_DIVISIONS = new Set([...ZHASULAN_DIVISIONS]);
 
     const forbidden = divisionCheck.rows.filter(row => {
@@ -8383,6 +8974,21 @@ app.post("/request-items-paid-bulk", async (req, res) => {
       });
     }
 
+    // KEDO finance rows require a full funding-pool allocation before payment.
+    if (paidValue === 'Да') {
+      const insufficient = await client.query(`
+        SELECT l.application_id::text AS application_id
+        FROM hr.kedo_finance_links l
+        WHERE l.zvk_row_id = ANY($1::bigint[])
+          AND COALESCE((SELECT SUM(a.amount) FROM public.zvk_funding_pool_allocations a
+                        WHERE a.zvk_row_id=l.zvk_row_id),0) < l.amount
+        LIMIT 1`,[row_ids]);
+      if (insufficient.rowCount) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({success:false,error:'Командировка: не выделены деньги из пула. Оплата запрещена.'});
+      }
+    }
+
     const head = await client.query(`
       SELECT approve_ermek_status
       FROM public.request_head
@@ -8396,13 +9002,7 @@ app.post("/request-items-paid-bulk", async (req, res) => {
       throw new Error("Оплачено можно ставить только после утверждения Ермека");
     }
 
-    // Жасулан завершает оплату только после отметки Арай.
-    if (loginNorm === "s_zhasulan") {
-      const withoutAray = divisionCheck.rows.filter(row => String(row.aray_paid || "").trim() !== "Да");
-      if (withoutAray.length) {
-        return res.status(409).json({ success:false, error:"Сначала Арай должна поставить «Оплачено Арай = Да»" });
-      }
-    }
+    // Жасулан завершает оплату независимо от отметки Арай.
 
     if (loginNorm === "k_arailym") {
       const delegatedRows = divisionCheck.rows.filter(row =>
@@ -11039,6 +11639,8 @@ app.get("/lzk/limits", async (req, res) => {
         COALESCE(l.amount, 0) AS amount_sum,
         COALESCE(l.fact_received, 0) AS fact_received,
         COALESCE(l.note, '') AS note,
+        COALESCE(l.created_by, '') AS created_by,
+        l.created_at,
 
         COALESCE(
           SUM(
@@ -11080,22 +11682,51 @@ app.get("/lzk/limits", async (req, res) => {
         l.price_without_vat,
         l.amount,
         l.fact_received,
-        l.note
+        l.note,
+        l.created_by,
+        l.created_at
 
       ORDER BY
         regexp_replace(l.idlzk, '\\D', '', 'g')::bigint ASC
     `);
 
-    const rows = q.rows.map(row => {
-      const plan = Number(row.plan || 0);
-      const approvedWithoutLzk = Number(row.fact_received || 0);
-      const approved = Number(row.fact_approved || 0);
-      const pending = Number(row.fact_not_approved || 0);
-
-      return {
-        ...row,
-        difference: plan - approvedWithoutLzk - approved,
-        difference2: plan - approvedWithoutLzk - approved - pending
+    // Единый источник с Панелью снабженца. Каждая ЗЛЗК учитывается один раз.
+    const links = await pool.query(`SELECT DISTINCT idlzk, idzlzk FROM lzk.requests
+      WHERE idlzk IS NOT NULL AND idzlzk IS NOT NULL`);
+    const ids = [...new Set(links.rows.map(r => r.idzlzk))];
+    const amounts = new Map(), quantities = new Map();
+    for (let i=0; i<ids.length; i+=500) {
+      const batch=ids.slice(i,i+500);
+      const [m,n]=await Promise.all([getLzkBalancesWithPrevious_(pool,batch),getSupplierPaymentQuantities_(pool,batch)]);
+      for(const r of m.rows) amounts.set(r.id_zlzk,r);
+      for(const r of n.rows) quantities.set(r.id_zlzk,r);
+    }
+    const totals=new Map();
+    for(const link of links.rows) {
+      const m=amounts.get(link.idzlzk), n=quantities.get(link.idzlzk);
+      const t=totals.get(link.idlzk)||{paidQty:0,paidAmount:0,pendingQty:0,pendingAmount:0,paidUnknown:false,pendingUnknown:false};
+      t.paidUnknown ||= !n || n.supplier_previous_qty==null || n.supplier_paid_qty==null;
+      t.pendingUnknown ||= !n || n.supplier_pending_qty==null;
+      t.paidQty+=Number(n?.supplier_previous_qty||0)+Number(n?.supplier_paid_qty||0);
+      t.paidAmount+=Number(m?.paid_previous||0)+Number(m?.paid||0);
+      t.pendingQty+=Number(n?.supplier_pending_qty||0);
+      t.pendingAmount+=Number(m?.pending||0);
+      totals.set(link.idlzk,t);
+    }
+    const rows=q.rows.map(row=>{
+      const plan=Number(row.plan||0), approvedWithoutLzk=Number(row.fact_received||0), approved=Number(row.fact_approved||0), pending=Number(row.fact_not_approved||0);
+      const t=totals.get(row.idlzk)||{paidQty:0,paidAmount:0,pendingQty:0,pendingAmount:0};
+      const paidQty=t.paidUnknown?null:Number(t.paidQty.toFixed(6));
+      const pendingQty=t.pendingUnknown?null:Number(t.pendingQty.toFixed(6));
+      return {...row,
+        difference:plan-approvedWithoutLzk-approved,
+        difference2:plan-approvedWithoutLzk-approved-pending,
+        payment_paid_qty:paidQty,
+        payment_paid_amount:Number(t.paidAmount.toFixed(2)),
+        payment_pending_qty:pendingQty,
+        payment_pending_amount:Number(t.pendingAmount.toFixed(2)),
+        payment_remaining_qty:paidQty==null||pendingQty==null?null:Number((plan-paidQty-pendingQty).toFixed(6)),
+        payment_remaining_amount:Number((Number(row.amount_sum||0)-t.paidAmount-t.pendingAmount).toFixed(2))
       };
     });
 
@@ -11185,8 +11816,8 @@ app.post('/lzk/limit-update', async (req, res) => {
     const materialName = lzkText(body.material_name);
     const unitName = lzkText(body.unit_name);
     const login = lzkText(body.login).toLowerCase();
-    const planQty = lzkNum(body.plan_qty);
-    const priceWithoutVat = lzkNum(body.price_without_vat);
+    const requestedPlanQty = lzkNum(body.plan_qty);
+    const requestedPriceWithoutVat = lzkNum(body.price_without_vat);
     const factReceived = lzkNum(body.fact_received ?? 0);
 
     if (!idlzk) throw new Error('IDLZK не передан');
@@ -11196,8 +11827,8 @@ app.post('/lzk/limit-update', async (req, res) => {
     if (!materialName) throw new Error('ТМЦ по факту не заполнено');
     if (!unitName) throw new Error('Ед.изм. не заполнена');
     if (!login) throw new Error('Логин пользователя не передан');
-    if (planQty === null || planQty < 0) throw new Error('Кол-во по плану заполнено неправильно');
-    if (priceWithoutVat === null || priceWithoutVat < 0) throw new Error('Цена без НДС заполнена неправильно');
+    if (login === 'z_karlygash' && (requestedPlanQty === null || requestedPlanQty < 0)) throw new Error('Кол-во по плану заполнено неправильно');
+    if (login === 'z_karlygash' && (requestedPriceWithoutVat === null || requestedPriceWithoutVat < 0)) throw new Error('Цена без НДС заполнена неправильно');
     if (factReceived === null || factReceived < 0) throw new Error('Одобрено без ЛЗК заполнено неправильно');
 
     const userResult = await client.query(`
@@ -11227,7 +11858,10 @@ app.post('/lzk/limit-update', async (req, res) => {
     await client.query('BEGIN');
 
     const limitResult = await client.query(`
-      SELECT idlzk
+      SELECT
+        idlzk,
+        COALESCE(plan_qty,0)::numeric AS plan_qty,
+        COALESCE(price_without_vat,0)::numeric AS price_without_vat
       FROM lzk.limits
       WHERE idlzk = $1
       FOR UPDATE
@@ -11236,6 +11870,16 @@ app.post('/lzk/limit-update', async (req, res) => {
     if (!limitResult.rows.length) {
       throw new Error('IDLZK не найден: ' + idlzk);
     }
+
+    // Только z_karlygash меняет план и цену.
+    // Остальные редакторы сохраняют текущие значения из БД.
+    const planQty = login === 'z_karlygash'
+      ? requestedPlanQty
+      : Number(limitResult.rows[0].plan_qty || 0);
+
+    const priceWithoutVat = login === 'z_karlygash'
+      ? requestedPriceWithoutVat
+      : Number(limitResult.rows[0].price_without_vat || 0);
 
     async function findByName(table, idCol, nameCol, name) {
       const q = await client.query(
@@ -11413,6 +12057,7 @@ app.post("/lzk/requests", async (req, res) => {
         material_name,
         unit,
         fact_qty,
+        initial_qty,
         pto_status,
         note,
         deadline,
@@ -11421,7 +12066,7 @@ app.post("/lzk/requests", async (req, res) => {
         updated_at
       )
       VALUES (
-        $1,$2,$3,COALESCE($4,NOW()),$5,$6,$7,$8,$9,$10,
+        $1,$2,$3,COALESCE($4,NOW()),$5,$6,$7,$8,$9,$10,$10,
         'На рассмотрении',$11,$12,$13,NOW(),NOW()
       )
     `, [
@@ -11523,6 +12168,159 @@ app.get("/lzk/requests/pending", (req, res) => {
 
 app.get("/lzk/requests/approved", (req, res) => {
   return getLzkRequestRows(req, res, true);
+});
+
+// ============================================================================
+// LZK: изменение количества после согласования первоначальной заявки.
+// Редактор видит проект изменения, но fact_qty меняется только после решения.
+// КАРЛЫГАШ (z_karlygash) вправе менять все заявки с немедленным утверждением.
+// Не запрещаем отрицательный остаток лимита: показываем его согласующему.
+// ============================================================================
+const LZK_QTY_APPROVER = 'z_karlygash';
+const lzkQtyNum = (v) => {
+  const x=String(v??'').trim().replace(',','.');
+  return /^\d{1,14}(?:\.\d{1,6})?$/.test(x) && Number.isFinite(Number(x)) ? Number(x) : null;
+};
+const lzkQtyError = (res,status,code) => res.status(status).json({success:false,error:code});
+async function lzkQtySnapshot(db, idzlzk){
+  const row=await db.query(`
+    SELECT r.idzlzk,r.idlzk,r.initiator,r.fact_qty,r.initial_qty,r.pto_status,
+      COALESCE(l.plan_qty,0) AS limit_qty,
+      COALESCE(l.fact_received,0) AS approved_without_lzk,
+      COALESCE((SELECT SUM(COALESCE(r2.fact_qty,0))
+        FROM lzk.requests r2 WHERE r2.idlzk=r.idlzk
+        AND lower(trim(COALESCE(r2.pto_status,''))) IN ('согласован','согласовано')),0) AS used_qty
+    FROM lzk.requests r
+    LEFT JOIN lzk.limits l ON l.idlzk=r.idlzk
+    WHERE r.idzlzk=$1 FOR UPDATE OF r
+  `,[idzlzk]);
+  return row.rows[0]||null;
+}
+// Текущий остаток лимита по ЗЛЗК: защищённый источник для окна изменения количества.
+app.get('/lzk/qty-changes/snapshot',async(req,res)=>{
+  try {
+    const actor=await getAuthenticatedFtUser(req);
+    if(!actor)return lzkQtyError(res,401,'AUTH_REQUIRED');
+    const id=String(req.query.idzlzk||'').trim().toUpperCase();
+    if(!/^ZLZK\d+$/.test(id))return lzkQtyError(res,400,'INVALID_ID');
+    const q=await pool.query(`
+      SELECT r.idzlzk,r.initiator,r.fact_qty,r.initial_qty,r.pto_status,
+             l.idlzk, l.plan_qty, l.fact_received,
+             COALESCE((SELECT SUM(COALESCE(x.fact_qty,0))
+               FROM lzk.requests x WHERE x.idlzk=r.idlzk
+                 AND lower(trim(COALESCE(x.pto_status,''))) IN ('согласован','согласовано')),0) AS approved_qty
+      FROM lzk.requests r
+      LEFT JOIN lzk.limits l ON l.idlzk=r.idlzk
+      WHERE r.idzlzk=$1 LIMIT 1
+    `,[id]);
+    const row=q.rows[0];
+    if(!row)return lzkQtyError(res,404,'ZLZK_NOT_FOUND');
+    const login=String(actor.login||'').trim().toLowerCase();
+    if(login!==LZK_QTY_APPROVER&&login!==String(row.initiator||'').trim().toLowerCase())
+      return lzkQtyError(res,403,'NO_RIGHTS');
+    if(!row.idlzk||row.plan_qty==null||row.fact_received==null)
+      return lzkQtyError(res,409,'LIMIT_DATA_MISSING');
+    const remaining=Number(row.plan_qty)-Number(row.fact_received)-Number(row.approved_qty);
+    res.json({success:true,idzlzk:id,initial_qty:row.initial_qty??row.fact_qty,
+      current_qty:row.fact_qty,limit_remaining_before:remaining,
+      plan_qty:row.plan_qty,approved_without_lzk:row.fact_received,approved_via_lzk:row.approved_qty});
+  } catch(e) {console.error('LZK QTY SNAPSHOT',e);res.status(500).json({success:false,error:e.message});}
+});
+app.post('/lzk/qty-changes/submit',async(req,res)=>{
+  const client=await pool.connect();
+  try {
+    const actor=await getAuthenticatedFtUser(req,client);
+    if(!actor)return lzkQtyError(res,401,'AUTH_REQUIRED');
+    const login=String(actor.login).trim().toLowerCase();
+    const id=String(req.body?.idzlzk||'').trim().toUpperCase();
+    const qty=lzkQtyNum(req.body?.qty);
+    const reason=String(req.body?.reason||'').trim().slice(0,1000);
+    if(!/^ZLZK\d+$/.test(id)||qty===null)return lzkQtyError(res,400,'INVALID_ID_OR_QTY');
+    await client.query('BEGIN');
+    const r=await lzkQtySnapshot(client,id);
+    if(!r){await client.query('ROLLBACK');return lzkQtyError(res,404,'ZLZK_NOT_FOUND');}
+    if(!['согласован','согласовано'].includes(String(r.pto_status||'').trim().toLowerCase())){
+      await client.query('ROLLBACK');return lzkQtyError(res,409,'ZLZK_NOT_APPROVED');
+    }
+    if(login!==LZK_QTY_APPROVER&&login!==String(r.initiator||'').trim().toLowerCase()){
+      await client.query('ROLLBACK');return lzkQtyError(res,403,'ONLY_INITIATOR_OR_KARLYGASH');
+    }
+    if(Math.abs(Number(r.fact_qty)-qty)<0.0000001){
+      await client.query('ROLLBACK');return lzkQtyError(res,409,'QTY_NOT_CHANGED');
+    }
+    const pending=await client.query(`SELECT id FROM lzk.request_qty_changes WHERE idzlzk=$1 AND status='PENDING'`,[id]);
+    if(pending.rowCount){await client.query('ROLLBACK');return lzkQtyError(res,409,'CHANGE_ALREADY_PENDING');}
+    const auto=login===LZK_QTY_APPROVER;
+    const saved=await client.query(`
+      INSERT INTO lzk.request_qty_changes
+        (idzlzk,idlzk,original_qty,previous_qty,proposed_qty,status,requested_by,
+         decided_by,decided_at,reason)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,CASE WHEN $9 THEN now() ELSE NULL END,$10)
+      RETURNING *
+    `,[id,r.idlzk,r.initial_qty??r.fact_qty,r.fact_qty,qty,auto?'APPROVED':'PENDING',
+      login,auto?login:null,auto,reason]);
+    if(auto)await client.query('UPDATE lzk.requests SET fact_qty=$2,updated_at=now() WHERE idzlzk=$1',[id,qty]);
+    await client.query('COMMIT');
+    res.json({success:true,change:saved.rows[0],
+      limit_remaining_before:Number(r.limit_qty)-Number(r.approved_without_lzk)-Number(r.used_qty),
+      limit_remaining_after_approval:Number(r.limit_qty)-Number(r.approved_without_lzk)-Number(r.used_qty)+Number(r.fact_qty)-qty});
+  }catch(e){try{await client.query('ROLLBACK')}catch(_){}console.error('LZK QTY SUBMIT',e);res.status(500).json({success:false,error:e.code==='23505'?'CHANGE_ALREADY_PENDING':e.message})}
+  finally{client.release()}
+});
+app.get('/lzk/qty-changes/pending',async(req,res)=>{
+  try{
+    const actor=await getAuthenticatedFtUser(req);
+    if(!actor)return lzkQtyError(res,401,'AUTH_REQUIRED');
+    if(String(actor.login).trim().toLowerCase()!==LZK_QTY_APPROVER)return lzkQtyError(res,403,'KARLYGASH_ONLY');
+    const q=await pool.query(`
+      SELECT c.*,r.object_name,r.material_name,r.unit,l.plan_qty AS limit_qty,
+       COALESCE(l.fact_received,0) AS approved_without_lzk,
+       COALESCE((SELECT SUM(COALESCE(x.fact_qty,0)) FROM lzk.requests x WHERE x.idlzk=c.idlzk AND lower(trim(COALESCE(x.pto_status,''))) IN ('согласован','согласовано')),0) AS used_qty,
+       COALESCE(l.plan_qty,0)-COALESCE(l.fact_received,0)-COALESCE((SELECT SUM(COALESCE(x.fact_qty,0)) FROM lzk.requests x WHERE x.idlzk=c.idlzk AND lower(trim(COALESCE(x.pto_status,''))) IN ('согласован','согласовано')),0) AS current_remaining,
+       COALESCE(l.plan_qty,0)-COALESCE(l.fact_received,0)-COALESCE((SELECT SUM(COALESCE(x.fact_qty,0)) FROM lzk.requests x WHERE x.idlzk=c.idlzk AND lower(trim(COALESCE(x.pto_status,''))) IN ('согласован','согласовано')),0)+c.previous_qty-c.proposed_qty AS proposed_remaining
+      FROM lzk.request_qty_changes c JOIN lzk.requests r ON r.idzlzk=c.idzlzk
+      LEFT JOIN lzk.limits l ON l.idlzk=c.idlzk
+      WHERE c.status='PENDING' ORDER BY c.requested_at ASC,c.id ASC LIMIT 500
+    `);
+    res.json({success:true,rows:q.rows});
+  }catch(e){console.error('LZK QTY PENDING',e);res.status(500).json({success:false,error:e.message})}
+});
+app.get('/lzk/qty-changes/history',async(req,res)=>{
+  try{
+    const actor=await getAuthenticatedFtUser(req);
+    if(!actor)return lzkQtyError(res,401,'AUTH_REQUIRED');
+    const id=String(req.query.idzlzk||'').trim().toUpperCase();
+    if(!/^ZLZK\d+$/.test(id))return lzkQtyError(res,400,'INVALID_ID');
+    const owner=await pool.query('SELECT initiator FROM lzk.requests WHERE idzlzk=$1',[id]);
+    if(!owner.rowCount)return lzkQtyError(res,404,'ZLZK_NOT_FOUND');
+    const login=String(actor.login).trim().toLowerCase();
+    if(login!==LZK_QTY_APPROVER&&login!==String(owner.rows[0].initiator||'').trim().toLowerCase())return lzkQtyError(res,403,'NO_RIGHTS');
+    const q=await pool.query('SELECT * FROM lzk.request_qty_changes WHERE idzlzk=$1 ORDER BY id DESC LIMIT 200',[id]);
+    res.json({success:true,rows:q.rows});
+  }catch(e){res.status(500).json({success:false,error:e.message})}
+});
+app.post('/lzk/qty-changes/decision',async(req,res)=>{
+  const client=await pool.connect();
+  try{
+    const actor=await getAuthenticatedFtUser(req,client);
+    if(!actor)return lzkQtyError(res,401,'AUTH_REQUIRED');
+    const login=String(actor.login).trim().toLowerCase();
+    if(login!==LZK_QTY_APPROVER)return lzkQtyError(res,403,'KARLYGASH_ONLY');
+    const id=Number(req.body?.change_id),approve=req.body?.approve;
+    if(!Number.isSafeInteger(id)||id<=0||typeof approve!=='boolean')return lzkQtyError(res,400,'INVALID_DECISION');
+    await client.query('BEGIN');
+    const change=(await client.query(`SELECT * FROM lzk.request_qty_changes WHERE id=$1 FOR UPDATE`,[id])).rows[0];
+    if(!change||change.status!=='PENDING'){await client.query('ROLLBACK');return lzkQtyError(res,409,'NOT_PENDING');}
+    const row=await lzkQtySnapshot(client,change.idzlzk);
+    if(!row||Number(row.fact_qty)!==Number(change.previous_qty)){
+      await client.query('ROLLBACK');return lzkQtyError(res,409,'QTY_CHANGED_SINCE_REQUEST');
+    }
+    if(approve){await client.query(`UPDATE lzk.requests SET fact_qty=$2,updated_at=now() WHERE idzlzk=$1`,[change.idzlzk,change.proposed_qty]);}
+    const updated=await client.query(`UPDATE lzk.request_qty_changes SET status=$2,decided_by=$3,decided_at=now(),decision_note=$4 WHERE id=$1 RETURNING *`,[id,approve?'APPROVED':'REJECTED',login,String(req.body?.note||'').trim().slice(0,1000)]);
+    await client.query('COMMIT');
+    res.json({success:true,change:updated.rows[0],limit_remaining_after:Number(row.limit_qty)-Number(row.used_qty)+(approve?Number(row.fact_qty)-Number(change.proposed_qty):0)});
+  }catch(e){try{await client.query('ROLLBACK')}catch(_){}console.error('LZK QTY DECISION',e);res.status(500).json({success:false,error:e.message})}
+  finally{client.release()}
 });
 
 app.post("/lzk/requests/qty", async (req, res) => {
@@ -11744,8 +12542,26 @@ app.get("/lzk/supply", async (req, res) => {
           r.deadline,
           r.documents_url,
           r.pto_status,
-          r.pto_date
+          r.pto_date,
+          COALESCE(lim.price_without_vat, 0)::numeric AS limit_unit_price,
+          CASE WHEN lim.idlzk IS NULL THEN NULL ELSE
+            LEAST(
+              GREATEST(COALESCE(r.fact_qty, 0), 0),
+              GREATEST(
+                COALESCE(lim.plan_qty, 0) - GREATEST(COALESCE(lim.fact_received, 0), 0) -
+                COALESCE(SUM(GREATEST(COALESCE(r.fact_qty, 0), 0)) OVER (
+                  PARTITION BY r.idlzk
+                  ORDER BY r.request_date ASC NULLS FIRST,
+                    NULLIF(regexp_replace(r.idzlzk, '\\D', '', 'g'), '')::bigint ASC NULLS FIRST,
+                    r.idzlzk ASC
+                  ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                ), 0),
+                0
+              )
+            )
+          END AS within_limit_qty
         FROM lzk.requests r
+        LEFT JOIN lzk.limits lim ON lim.idlzk = r.idlzk
         WHERE lower(trim(COALESCE(r.pto_status, '')))
               IN ('согласован', 'согласовано')
       ),
@@ -11758,6 +12574,8 @@ app.get("/lzk/supply", async (req, res) => {
           ''::text AS idplxk,
           'base'::text AS row_type,
           a.initiator,
+          a.fact_qty AS request_qty,
+          a.within_limit_qty,
           to_char(a.request_date, 'DD.MM.YYYY HH24:MI') AS request_date,
           a.object_name AS object,
           a.constructive_name AS constructive,
@@ -11765,7 +12583,9 @@ app.get("/lzk/supply", async (req, res) => {
           a.material_name AS tmc_name,
           a.unit,
           COALESCE(a.fact_qty, 0) AS qty,
-          a.note,
+          concat_ws(E'\n', NULLIF(a.note,''),
+            (SELECT string_agg(to_char(h.created_at AT TIME ZONE 'Asia/Almaty','DD.MM.YYYY, HH24:MI:SS') || ' · ' || h.author_login || ' · ' || h.note, E'\n' ORDER BY h.id)
+             FROM lzk.request_note_history h WHERE h.idzlzk=a.idzlzk)) AS note,
           to_char(a.deadline, 'YYYY-MM-DD') AS deadline,
           a.documents_url AS pdf,
           a.pto_status AS pto,
@@ -11781,8 +12601,10 @@ app.get("/lzk/supply", async (req, res) => {
           s.comparison_protocol,
           s.supplier_name,
           s.contract_details,
-          s.unit_price,
+          a.limit_unit_price AS limit_unit_price,
+          s.unit_price AS supply_unit_price,
           s.total_cost,
+          s.delivery_cost,
           s.payment_invoice,
           s.delivery_terms,
           s.payment_terms,
@@ -11824,6 +12646,8 @@ app.get("/lzk/supply", async (req, res) => {
           s.idplxk,
           'component'::text AS row_type,
           a.initiator,
+          a.fact_qty AS request_qty,
+          a.within_limit_qty,
           to_char(a.request_date, 'DD.MM.YYYY HH24:MI') AS request_date,
           a.object_name AS object,
           a.constructive_name AS constructive,
@@ -11831,7 +12655,9 @@ app.get("/lzk/supply", async (req, res) => {
           s.component AS tmc_name,
           a.unit,
           COALESCE(s.ordered_qty, 0) AS qty,
-          a.note,
+          concat_ws(E'\n', NULLIF(a.note,''),
+            (SELECT string_agg(to_char(h.created_at AT TIME ZONE 'Asia/Almaty','DD.MM.YYYY, HH24:MI:SS') || ' · ' || h.author_login || ' · ' || h.note, E'\n' ORDER BY h.id)
+             FROM lzk.request_note_history h WHERE h.idzlzk=a.idzlzk)) AS note,
           to_char(a.deadline, 'YYYY-MM-DD') AS deadline,
           a.documents_url AS pdf,
           a.pto_status AS pto,
@@ -11847,8 +12673,10 @@ app.get("/lzk/supply", async (req, res) => {
           s.comparison_protocol,
           s.supplier_name,
           s.contract_details,
-          s.unit_price,
+          a.limit_unit_price AS limit_unit_price,
+          s.unit_price AS supply_unit_price,
           s.total_cost,
+          s.delivery_cost,
           s.payment_invoice,
           s.delivery_terms,
           s.payment_terms,
@@ -11920,6 +12748,12 @@ app.post("/lzk/supply/save", async (req, res) => {
       });
     }
 
+    const hasDeliveryCost = Object.prototype.hasOwnProperty.call(body, "delivery_cost");
+    const deliveryCost = body.delivery_cost == null || String(body.delivery_cost).trim() === "" ? null : lzkNum(body.delivery_cost);
+    if (hasDeliveryCost && body.delivery_cost != null && String(body.delivery_cost).trim() !== "" &&
+        (deliveryCost === null || !Number.isFinite(deliveryCost) || deliveryCost < 0)) {
+      return res.status(400).json({success:false, error:"Стоимость доставки должна быть числом не меньше 0"});
+    }
     await client.query("BEGIN");
 
     const q = await client.query(`
@@ -11947,6 +12781,7 @@ app.post("/lzk/supply/save", async (req, res) => {
         onec_receipt_status,
         purchase_status_note,
         documents_esf,
+        delivery_cost,
         created_at,
         updated_at
       )
@@ -11974,6 +12809,7 @@ app.post("/lzk/supply/save", async (req, res) => {
         $21,
         $22,
         $23,
+        $24,
         NOW(),
         NOW()
       )
@@ -11984,7 +12820,7 @@ app.post("/lzk/supply/save", async (req, res) => {
         payment_status = EXCLUDED.payment_status,
         documents_status = EXCLUDED.documents_status,
         receive_status = EXCLUDED.receive_status,
-        received_qty = EXCLUDED.received_qty,
+        received_qty = lzk.supply.received_qty,
         trust_qty = EXCLUDED.trust_qty,
         trust_from = EXCLUDED.trust_from,
         trust_invoice = EXCLUDED.trust_invoice,
@@ -12000,6 +12836,7 @@ app.post("/lzk/supply/save", async (req, res) => {
         onec_receipt_status = EXCLUDED.onec_receipt_status,
         purchase_status_note = EXCLUDED.purchase_status_note,
         documents_esf = EXCLUDED.documents_esf,
+        delivery_cost = CASE WHEN $25::boolean THEN EXCLUDED.delivery_cost ELSE lzk.supply.delivery_cost END,
 
         updated_at = NOW()
       RETURNING *
@@ -12011,7 +12848,7 @@ app.post("/lzk/supply/save", async (req, res) => {
       body.payment || null,
       body.documents || null,
       body.receive_tmc || null,
-      receivedQty,
+      0,
       body.trust_qty || null,
       body.trust_who || null,
       body.trust_invoice || null,
@@ -12026,7 +12863,9 @@ app.post("/lzk/supply/save", async (req, res) => {
       (body.destination_warehouse_mol ?? null),
       (body.onec_receipt_status ?? null),
       (body.purchase_status_note ?? null),
-      (body.documents_esf ?? null)
+      (body.documents_esf ?? null),
+      deliveryCost,
+      hasDeliveryCost
     ]);
     // ВАЖНО: lzk.limits.fact_received теперь используется как "Одобрено без ЛЗК".
     // Панель снабженца больше не должна перезаписывать это ручное поле.
@@ -12036,7 +12875,7 @@ app.post("/lzk/supply/save", async (req, res) => {
     res.json({
       success: true,
       row: q.rows[0],
-      received_qty: receivedQty
+      received_qty: q.rows[0].received_qty
     });
 
   } catch (e) {
@@ -13225,7 +14064,6 @@ app.post('/lzk/limit-create', async (req, res) => {
     const materialName = lzkText(body.material_name);
     const unitName = lzkText(body.unit_name);
     const login = lzkText(body.login).toLowerCase();
-    const priceWithoutVat = lzkNum(body.price_without_vat);
 
     if (!objectName) throw new Error('Объект не заполнен');
     if (!constructiveName) throw new Error('Конструктив не заполнен');
@@ -13233,7 +14071,6 @@ app.post('/lzk/limit-create', async (req, res) => {
     if (!materialName) throw new Error('ТМЦ по факту не заполнено');
     if (!unitName) throw new Error('Ед.изм. не заполнена');
     if (!login) throw new Error('Логин пользователя не передан');
-    if (priceWithoutVat === null || priceWithoutVat < 0) throw new Error('Цена без НДС заполнена неправильно');
 
     // Роль определяем на сервере из public.users, а не доверяем роли из браузера.
     const userRoleResult = await client.query(`
@@ -13248,14 +14085,19 @@ app.post('/lzk/limit-create', async (req, res) => {
     }
 
     const roleLzk = lzkText(userRoleResult.rows[0].role_lzk).toLowerCase();
-    const isInitiator = roleLzk === 'initiator' || roleLzk === 'инициатор';
+    const canSetPlanPrice = login === 'z_karlygash';
 
-    // Инициатор может создать строку лимита, но план ему всегда сохраняем как 0.
-    // Для остальных ролей сохраняем введенное значение.
-    const planQty = isInitiator ? 0 : lzkNum(body.plan_qty);
+    // Создать лимит может любой активный пользователь.
+    // Кол-во по плану и Цена без НДС задаются только z_karlygash.
+    // Для остальных сервер принудительно сохраняет 0.
+    const planQty = canSetPlanPrice ? lzkNum(body.plan_qty) : 0;
+    const priceWithoutVat = canSetPlanPrice ? lzkNum(body.price_without_vat) : 0;
 
     if (planQty === null || planQty < 0) {
       throw new Error('Кол-во по плану заполнено неправильно');
+    }
+    if (priceWithoutVat === null || priceWithoutVat < 0) {
+      throw new Error('Цена без НДС заполнена неправильно');
     }
 
     await client.query('BEGIN');
@@ -13376,8 +14218,10 @@ app.post('/lzk/limit-create', async (req, res) => {
         unit_name,
         plan_qty,
         price_without_vat,
-        amount
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+        amount,
+        created_by,
+        created_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,now())
     `, [
       idlzk,
       objectRow.id,
@@ -13392,7 +14236,8 @@ app.post('/lzk/limit-create', async (req, res) => {
       unitName,
       planQty,
       priceWithoutVat,
-      amount
+      amount,
+      login
     ]);
 
     await client.query('COMMIT');
@@ -15504,7 +16349,7 @@ app.post("/zvk-funding-pools/save", async (req, res) => {
       isTruthy(req.body?.is_admin) ||
       isTruthy(req.body?.is_all) ||
       isTruthy(req.body?.can_edit_all) ||
-      ["b_erkin", "s_zhasulan", "a_zaitova", "t_serik"].includes(actor.toLowerCase());
+      ["b_erkin", "s_zhasulan", "k_ermek", "a_zaitova", "t_serik"].includes(actor.toLowerCase());
 
     if (!adminOk) {
       const ok = await canEditRowByLogin(client, rid, actor);
@@ -15993,6 +16838,67 @@ app.get("/draft-funding-logins", async (req, res) => {
   }
 });
 
+// =====================================================
+// ИСТОРИЯ ОПЕРАТИВКИ ПО ПУЛАМ
+// GET /draft-funding-pools/history?login=...
+// Возвращает существующие распределения и сохранённые переводы.
+// Данные, удалённые до включения журнала, восстановить невозможно.
+// =====================================================
+app.get("/draft-funding-pools/history", async (req, res) => {
+  try {
+    const login = String(req.query.login || "").trim().toLowerCase();
+    const allowed = ["b_erkin", "s_zhasulan", "k_ermek", "a_zaitova"];
+    if (!allowed.includes(login)) {
+      return res.status(403).json({ success: false, error: "Нет доступа к истории денежных пулов" });
+    }
+
+    const result = await pool.query(`
+      SELECT * FROM (
+        SELECT
+          'Распределение'::text AS event_type,
+          child.created_at,
+          child.created_by AS actor_login,
+          child.beneficiary_login,
+          child.legal_entity,
+          child.source_name,
+          child.money_type,
+          child.object_name,
+          child.amount,
+          child.id AS event_id,
+          1 AS event_order
+        FROM public.draft_funding_pool child
+        WHERE child.parent_pool_id IS NOT NULL
+
+        UNION ALL
+
+        SELECT
+          'Перевод между пулами'::text AS event_type,
+          tr.created_at,
+          tr.created_by AS actor_login,
+          tr.beneficiary_login,
+          COALESCE(tr.to_legal_entity, tr.from_legal_entity) AS legal_entity,
+          COALESCE(source_pool.source_name, target_pool.source_name) AS source_name,
+          COALESCE(source_pool.money_type, target_pool.money_type) AS money_type,
+          CONCAT_WS(' → ', NULLIF(tr.from_object_name, ''), NULLIF(tr.to_object_name, '')) AS object_name,
+          tr.amount,
+          tr.id AS event_id,
+          2 AS event_order
+        FROM public.draft_funding_pool_transfer tr
+        LEFT JOIN public.draft_funding_pool source_pool ON source_pool.id = tr.from_pool_id
+        LEFT JOIN public.draft_funding_pool target_pool ON target_pool.id = tr.to_pool_id
+      ) history
+      ORDER BY created_at DESC NULLS LAST, event_order DESC, event_id DESC
+      LIMIT 2000
+    `);
+
+    res.set("Cache-Control", "no-store");
+    return res.json({ success: true, rows: result.rows });
+  } catch (e) {
+    console.error("DRAFT FUNDING HISTORY ERROR:", e);
+    return res.status(500).json({ success: false, error: e.message });
+  }
+});
+
 app.get("/draft-funding-pools/manage", async (req, res) => {
   try {
     const q = await pool.query(`
@@ -16114,6 +17020,7 @@ app.post("/draft-funding-pools/create", async (req, res) => {
     }
 
     await client.query("COMMIT");
+    kedoFinanceOnPoolChange_("/draft-funding-pools/create");
 
     return res.json({
       success: true,
@@ -16224,6 +17131,7 @@ app.put("/draft-funding-pools/:poolId", async (req, res) => {
     `, [poolId, legalEntity, sourceName, moneyType]);
 
     await client.query("COMMIT");
+    kedoFinanceOnPoolChange_("/draft-funding-pools/:poolId");
     return res.json({ success:true, row:upd.rows[0] });
 
   } catch (e) {
@@ -16335,7 +17243,7 @@ app.post("/draft-funding-pools/:poolId/return", async (req, res) => {
     const poolId = Number(req.params.poolId);
     const amount = Number(req.body?.amount);
     const login = String(req.body?.login || "").trim().toLowerCase();
-    const allowed = ["b_erkin", "s_zhasulan", "k_ermek"];
+    const allowed = ["b_erkin", "s_zhasulan", "a_zaitova", "k_ermek"];
 
     if (!allowed.includes(login)) {
       return res.status(403).json({
@@ -16431,6 +17339,7 @@ app.post("/draft-funding-pools/:poolId/return", async (req, res) => {
     }
 
     await client.query("COMMIT");
+    kedoFinanceOnPoolChange_("/draft-funding-pools/:poolId/return");
 
     return res.json({
       success:true,
@@ -16714,6 +17623,7 @@ app.post("/draft-funding-pools/:poolId/transfer", async (req, res) => {
     ]);
 
     await client.query("COMMIT");
+    kedoFinanceOnPoolChange_("/draft-funding-pools/:poolId/transfer");
 
     return res.json({
       success:true,
@@ -16913,6 +17823,7 @@ app.post("/draft-funding-pools/:poolId/transfer-unallocated-legal-entity", async
     `, [poolId, newSourceTotalCents / 100]);
 
     await client.query("COMMIT");
+    kedoFinanceOnPoolChange_("/draft-funding-pools/:poolId/transfer-unallocated-legal-entity");
 
     return res.json({
       success:true,
@@ -17021,7 +17932,7 @@ app.post("/draft-funding-pools/:poolId/allocate", async (req, res) => {
     const amount = Number(body.amount);
 
     const allocatorLogin = createdBy.toLowerCase();
-    const allowedAllocators = ["b_erkin", "s_zhasulan", "k_ermek"];
+    const allowedAllocators = ["b_erkin", "s_zhasulan", "a_zaitova", "k_ermek"];
 
     if (!allowedAllocators.includes(allocatorLogin)) {
       return res.status(403).json({
@@ -17150,6 +18061,7 @@ app.post("/draft-funding-pools/:poolId/allocate", async (req, res) => {
     ]);
 
     await client.query("COMMIT");
+    kedoFinanceOnPoolChange_("/draft-funding-pools/:poolId/allocate");
 
     return res.json({
       success: true,
@@ -17219,7 +18131,7 @@ app.post("/pre-registry/amount-save", async (req, res) => {
 
     // r_gulnur сохраняет прежний полный доступ.
     // Остальные пользователи могут менять ДоРеестр только по своей строке ФТ.
-    if (actor !== "r_gulnur") {
+    if (actor !== "r_gulnur" && actor !== "s_zhasulan" && actor !== "k_ermek") {
       const ownRow = await canEditRowByLogin(pool, rowId, actor);
       if (!ownRow) {
         return res.status(403).json({
@@ -17387,7 +18299,7 @@ app.post("/pre-registry/create", async (req, res) => {
 
     // r_gulnur сохраняет прежний полный доступ.
     // Любой другой инициатор может создать ДоРеестр только по своим строкам.
-    if (actor !== "r_gulnur") {
+    if (actor !== "r_gulnur" && actor !== "s_zhasulan" && actor !== "k_ermek") {
       for (const rowId of ids) {
         const ownRow = await canEditRowByLogin(client, rowId, actor);
         if (!ownRow) {
@@ -17741,6 +18653,46 @@ app.post("/pre-registry/save-approval-amount", async (req, res) => {
 // НЕ меняем zvk.to_pay.
 // НЕ меняем Источник.
 // =====================================================
+app.post('/pre-registry/reject', async (req, res) => {
+  try {
+    const actor = normalizeLogin_(req.body?.login);
+    const itemId = Number(req.body?.item_id);
+    if (actor !== 'k_ermek') {
+      return res.status(403).json({ success: false, error: 'ONLY_K_ERMEK' });
+    }
+    if (!Number.isSafeInteger(itemId) || itemId <= 0) {
+      return res.status(400).json({ success: false, error: 'INVALID_ITEM_ID' });
+    }
+    // Условие UPDATE проверяется атомарно: утверждённую или распределённую
+    // запись нельзя отклонить даже при устаревших данных на странице.
+    const result = await pool.query(`
+      UPDATE public.pre_registry_items
+      SET approval_status = 'Отклонено',
+          approved_amount = 0,
+          approved_by = NULL,
+          approved_at = NULL,
+          updated_at = NOW()
+      WHERE id = $1
+        AND approval_status = 'Ожидает'
+        AND distributed_at IS NULL
+        AND COALESCE(distributed_by, '') = ''
+      RETURNING *
+    `, [itemId]);
+    if (!result.rows.length) {
+      return res.status(409).json({
+        success: false,
+        error: 'ITEM_NOT_PENDING',
+        message: 'Запись не найдена либо уже обработана. Обновите ДоРеестр.'
+      });
+    }
+    return res.json({ success: true, row: result.rows[0] });
+  } catch (e) {
+    console.error('PRE REGISTRY REJECT ERROR:', e);
+    return res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+
 app.post("/pre-registry/approve", async (req, res) => {
   try {
     const {
@@ -18380,19 +19332,22 @@ function hrApiGuard_(req,res,next) {
   if(a.length!==b.length || !crypto.timingSafeEqual(a,b))return res.status(401).json({success:false,error:'HR_UNAUTHORIZED'});
   next();
 }
-const hrStatusLabel_ = s => ({draft:'Черновик',submitted:'Ожидает подписи',approved:'Согласовано',rejected:'Отклонено',signing:'На подписании',signed:'Подписано ЭЦП',cancelled:'Отменено'}[s]||s);
+// Локальные заявки на командировку. Dudocs не используется.
+const hrStatusLabel_ = s => ({draft:'Черновик',submitted:'Ожидает подписи',approved:'Согласовано',rejected:'Отклонено',signing:'На подписании',signed:'Подписан',cancelled:'Отозвана',hr_confirmed:'Подтверждено кадровиком'}[s]||s);
 const hrClean_ = (v,max=300)=>String(v??'').trim().slice(0,max);
 const hrLogin_ = v=>hrClean_(v,80).toLowerCase();
 const hrRequired_ = (v,name,max=300)=>{const s=hrClean_(v,max);if(!s)throw Object.assign(new Error('Не заполнено: '+name),{status:400});return s;};
 const hrPublic_ = r=>({
-  id:r.request_no || String(r.id), owner_login:r.employee_login, employee:r.employee_name,
+  id:r.request_no || String(r.id), owner_login:r.employee_login, created_by_login:r.created_by_login, employee:r.employee_name,
   employee_number:r.personnel_no||'',position:r.job_title||'',department:r.department||'',category:r.employee_category||'',
   legal_entity:r.legal_entity||'',destination:[r.destination_city,r.destination_country].filter(Boolean).join(', '),
   date_from:r.date_from instanceof Date?r.date_from.toISOString().slice(0,10):String(r.date_from||'').slice(0,10),
   date_to:r.date_to instanceof Date?r.date_to.toISOString().slice(0,10):String(r.date_to||'').slice(0,10),
   city_type:r.city_category||'',travel_route:r.travel_route||'',lodging_days:r.lodging_days??null,stays:r.lodging_stays||[],funding_source:r.funding_source||'',basis:r.basis_document||'',purpose:r.purpose||'',
-  status:r.signature_status==='crypto_verified_pending_trust'?'Подпись получена (проверка)':hrStatusLabel_(r.status),signature_status:r.signature_status||'',created_at:r.created_at,updated_at:r.updated_at,
+  deputy_approved:r.deputy_action==='deputy_approve',deputy_approved_at:r.deputy_action==='deputy_approve'?r.deputy_action_at:null,
+  deputy_assigned:hrDeputyCanSee_(r.employee_name),raw_status:r.status,status:r.signature_status==='crypto_verified_pending_trust'?'Подпись получена (проверка)':hrStatusLabel_(r.status),signature_status:r.signature_status||'',created_at:r.created_at,updated_at:r.updated_at,
   reviewer:r.director_decided_at?r.director_login:'',reviewed_at:r.director_decided_at||'',review_comment:r.director_comment||'',
+  order_number:r.order_number||'',order_date:r.order_date instanceof Date?r.order_date.toISOString().slice(0,10):String(r.order_date||'').slice(0,10),order_pdf_url:r.order_pdf_url||'',
   days_count:r.days_count,per_diem_amount:r.per_diem_amount,lodging_amount:r.lodging_amount,
   travel_amount:r.travel_amount,other_amount:r.other_amount,daily_rate:r.daily_rate,total_amount:r.total_amount
 });
@@ -18400,20 +19355,41 @@ const hrError_ = (res,e)=>{const code=e.status||500;if(code>=500)console.error('
 
 app.get('/hr/trips',hrApiGuard_,async(req,res)=>{
  try{
-  const login=hrLogin_(req.query.login);if(!login)return res.status(400).json({success:false,error:'LOGIN_REQUIRED'});
-  const director=login==='k_ermek';
-  const q=director
-    ?'SELECT r.*,j.sign_status AS signature_status FROM hr.trip_requests r LEFT JOIN hr.trip_order_signature_jobs j ON j.trip_request_id=r.id ORDER BY r.created_at DESC,r.id DESC LIMIT 2000'
-    :'SELECT r.*,j.sign_status AS signature_status FROM hr.trip_requests r LEFT JOIN hr.trip_order_signature_jobs j ON j.trip_request_id=r.id WHERE lower(btrim(r.employee_login))=$1 ORDER BY r.created_at DESC,r.id DESC LIMIT 2000';
-  const out=await pool.query(q,director?[]:[login]);
-  res.json({success:true,is_director:director,rows:out.rows.map(hrPublic_)});
+  const verified=await getAuthenticatedFtUser(req);
+  if(!verified)return res.status(401).json({success:false,error:'HR_SESSION_REQUIRED'});
+  const login=hrLogin_(verified.login);
+  if(req.query.login && hrLogin_(req.query.login)!==login)return res.status(403).json({success:false,error:'HR_SESSION_REQUIRED'});
+  const director=login==='k_ermek',personnel=login==='h_r',deputy=login==='v_shevchenko';
+  const viewAll=['b_erkin','s_zhasulan','k_ermek','h_r','a_symbat'].includes(login);
+  // Restricted users see only trips they initiated, not trips assigned to an employee.
+  // No deputy exception for list visibility; privileged logins are checked above.
+  const where=viewAll?'':' WHERE lower(btrim(r.created_by_login))=$1';
+  const q=`SELECT r.*,NULL::text AS signature_status,a.action AS deputy_action,a.occurred_at AS deputy_action_at
+    FROM hr.trip_requests r LEFT JOIN LATERAL (
+      SELECT action,occurred_at FROM hr.trip_approval_log
+      WHERE trip_id=r.id AND action IN ('deputy_approve','edit','withdraw')
+      ORDER BY occurred_at DESC,id DESC LIMIT 1
+    ) a ON true`+where+' ORDER BY r.created_at DESC,r.id DESC LIMIT 2000';
+  const out=await pool.query(q,viewAll?[]:[login]);
+  res.json({success:true,is_director:director,is_hr:personnel,is_deputy:deputy,rows:out.rows.map(hrPublic_)});
  }catch(e){hrError_(res,e)}
 });
-app.post('/hr/trips',hrApiGuard_,async(req,res)=>{
- const client=await pool.connect();
- try{
-  const b=req.body||{},login=hrLogin_(b.login);
-  if(!login)throw Object.assign(new Error('LOGIN_REQUIRED'),{status:400});
+
+// Справочник по списку от 23.10.2026. Различающиеся должности сохранены отдельно.
+const hrEmployeeDirectory_ = [["Абданов Аңсар Талғатұлы", "Техник-геодезист", "Специалисты", "k_ermek", ""], ["Абдухалық Баян", "Юрист", "Специалисты", "k_ermek", ""], ["Аблаев Руслан Умарбекович", "Водитель Миксера", "Специалисты", "k_ermek", ""], ["Агзамов Родислав Гиффатович", "Водитель легкового автотранспррта", "Специалисты", "k_ermek", ""], ["Айжамбаева Айгерим Нурмуханбетовна", "Инженер ПТО", "Специалисты", "k_ermek", ""], ["Аканов Нуржан Бахтиярович", "Юрист", "Специалисты", "k_ermek", ""], ["Алдияров Шадияр Даулетдиярұлы", "Геодезист", "Специалисты", "k_ermek", ""], ["Алибек Дидар Ғайдарұлы", "Геодезист", "Специалисты", "k_ermek", "v_shevchenko"], ["Альжанов Касымбек Гинаятович", "Инженер ПТО", "Специалисты", "k_ermek", "v_shevchenko"], ["Альжанова Алтынгуль Алпамысовна", "Специалист по оперучету", "Специалисты", "k_ermek", ""], ["Анашова Алия Жумакуловна", "Бухгалтер-материалист", "Специалисты", "k_ermek", ""], ["Арзаматов Ержан Борангазиевич", "Заведующий складом", "Специалисты", "k_ermek", ""], ["Асқарбай Құлыбек Ерболатұлы", "Мастер участка", "Специалисты", "k_ermek", ""], ["Асыкбеков Ерсултан Казыханович", "Инженер ПТО", "Специалисты", "k_ermek", "v_shevchenko"], ["Асылбек Сағындық Сәкенұлы", "Аналитик", "Специалисты", "k_ermek", ""], ["Аяпбергенов Нургамит Нургалиевич", "Дорожный рабочий", "Специалисты", "k_ermek", ""], ["Аяпов Болат Рспаевич", "Механик", "Специалисты", "k_ermek", ""], ["Әбдірахман Сымбат Жексенқұлқызы", "Менеджер по развитию", "Специалисты", "k_ermek", ""], ["Әбдуәли Айдәулет Нұрланұлы", "Подсобный рабочий", "Специалисты", "k_ermek", ""], ["Баймагамбетов Еркин Дукетбаевич", "Начальник планово-экономического отдела", "Начальники", "k_ermek", ""], ["Баймолдин Куаныш Маратович", "Менеджер отдела снабжения", "Специалисты", "k_ermek", "v_shevchenko"], ["Баукенов Ардак Мейрамулы", "Менеджер отдела снабжения", "Специалисты", "k_ermek", ""], ["Баянбек Тимур", "Производитель работ", "Специалисты", "k_ermek", ""], ["Бибик Людмила Сергеевна", "Заведующий складом", "Специалисты", "k_ermek", ""], ["Бижуманова Зарина Есканатовна", "Начальник производственно-технического отдела", "Начальники", "k_ermek", ""], ["Бодягин Сергей Павлович", "Машинист погрузчика", "Специалисты", "k_ermek", ""], ["Болысов Ракымжан Естемесович", "Машинист автогрейдера", "Специалисты", "k_ermek", ""], ["Булатов Алмаз Аманжолович", "Специалист по учету ГСМ", "Специалисты", "k_ermek", ""], ["Габаев Малик Борисович", "Механик", "Специалисты", "k_ermek", ""], ["Гатовский Михаил Евгеньевич", "Руководитель проекта", "Специалисты", "k_ermek", "v_shevchenko"], ["Гишкелюк Сергей Иосифович", "Руководитель проекта", "Специалисты", "k_ermek", "v_shevchenko"], ["Губская Наталья Ивановна", "HR-Специалист", "Специалисты", "k_ermek", ""], ["Днишев Темирлан Алманович", "Специалист АХЧ", "Специалисты", "k_ermek", ""], ["Дорж Омиртай", "Сторож", "Специалисты", "k_ermek", ""], ["Елеуғазиев Бақытжан Айтқазыұлы", "Геодезист", "Специалисты", "k_ermek", ""], ["Ерджанов Нуртаза Нурджанович", "Машинист экскаватора", "Специалисты", "k_ermek", ""], ["Ерисковский Виталий Евгеньевич", "Производитель работ", "Специалисты", "k_ermek", "v_shevchenko"], ["Ерлік Расул Қанатұлы", "Специалист СБ", "Специалисты", "k_ermek", ""], ["Ермагамбетова Валентина Саиновна", "Инженер ПТО", "Специалисты", "k_ermek", ""], ["Ермаганбетов Мухтар Баяндыевич", "Бухгалтер-материалист", "Специалисты", "k_ermek", ""], ["Жаишібек Елнұр Илинарұлы", "Руководитель проекта", "Специалисты", "k_ermek", "v_shevchenko"], ["Жакаева Алима Абилкановна", "Менеджер по развитию", "Специалисты", "k_ermek", ""], ["Жалмаганова Маржан Кошкимбаевна", "Специалист по государственным закупкам", "Специалисты", "k_ermek", ""], ["Жарқымбаева Қарлығаш Талғатқызы", "Ведущий инженер ПТО", "Специалисты", "k_ermek", ""], ["Жунусов Жуматай Жумашович", "Машинист автогрейдера", "Специалисты", "k_ermek", ""], ["Жұмабекұлы Айболат", "Инженер ПТО", "Специалисты", "k_ermek", "v_shevchenko"], ["Заитова Алия Исмагиловна", "Главный бухгалтер", "Начальники", "k_ermek", ""], ["Ибрашев Жомарт Бактыбаевич", "Машинист гусеничного крана", "Специалисты", "k_ermek", ""], ["Игизбаева Мадина Елюбаевна", "Офис-менеджер", "Специалисты", "k_ermek", ""], ["Ильина Галина Николаевна", "Подсобный рабочий", "Специалисты", "k_ermek", ""], ["Искаков Ерлан Муратович", "Специалист по снабжению", "Специалисты", "k_ermek", ""], ["Кайраханов Досан Бекенович", "Механик", "Специалисты", "k_ermek", "v_shevchenko"], ["Кайроллаев Темирлан Нуртаевич", "Оператор фрезы", "Специалисты", "k_ermek", ""], ["Калиев Серик Маликович", "Начальник отдела геодезии", "Начальники", "k_ermek", ""], ["Капитоненко Алексей Викторович", "Главный механик", "Начальники", "k_ermek", ""], ["Касенов Ермек Ергазыевич", "Управляющий директор", "Руководство", "k_ermek", ""], ["Касенова Арайлым Бакытбековна", "Бухгалтер", "Специалисты", "k_ermek", ""], ["Касенова Жанар Амантаевна", "Финансовый аналитик", "Специалисты", "k_ermek", ""], ["Катвалян Вардан Коляевич", "Водитель легкового автотранспррта", "Специалисты", "k_ermek", ""], ["Кенжалина Булбул Бакытжановна", "Инженер-сметчик", "Специалисты", "k_ermek", ""], ["Кенжебаева Самал Мухтаровна", "Бухгалтер-материалист", "Специалисты", "k_ermek", ""], ["Кеңесбай Дәулет Рүстемұлы", "Дорожный рабочий", "Специалисты", "k_ermek", ""], ["Койлибаев Марат Ерланович", "Директор по строительству", "Руководство", "k_ermek", ""], ["Колесников Александр Иванович", "Инженер ПТО", "Специалисты", "k_ermek", "v_shevchenko"], ["Колесниченко Владимир Борисович", "Машинист катка", "Специалисты", "k_ermek", ""], ["Комар Михаил Юрьевич", "Слесарь", "Специалисты", "k_ermek", ""], ["Кузнецов Сергей Александрович", "Начальник участка", "Начальники", "k_ermek", "v_shevchenko"], ["Локшина Нина Федоровна", "Инженер-сметчик", "Специалисты", "k_ermek", ""], ["Лопухов Александр Сергеевич", "Помощник оператора БСУ", "Специалисты", "k_ermek", ""], ["Лосев Олег Аркадьевич", "Инженер по ОТ и ТБ", "Специалисты", "k_ermek", ""], ["Майрамбаев Канат Жанкелдиулы", "Дорожный рабочий", "Специалисты", "k_ermek", ""], ["Максимов Павел Валерьевич", "Прораб (производитель работ)", "Специалисты", "k_ermek", "v_shevchenko"], ["Малгаждар Саят Зиятулы", "Заместитель начальника отдела снабжения", "Специалисты", "k_ermek", ""], ["Матолинец Дмитрий Валерьевич", "Дорожный рабочий", "Специалисты", "k_ermek", ""], ["Мешитбаева Куралай Махамбетовна", "уборщица помещений", "Специалисты", "k_ermek", ""], ["Моисеева Нина Петровна", "Инженер-сметчик", "Специалисты", "k_ermek", ""], ["Мустафин Сагдат Шахматович", "Машинист экскаватора", "Специалисты", "k_ermek", ""], ["Нагметжанов Биржан Камалович", "начальник участка", "Специалисты", "k_ermek", ""], ["Наурызов Диас Сарсенбекұлы", "Дорожный рабочий", "Специалисты", "k_ermek", ""], ["Ниязалы Әлібек Берікұлы", "Руководитель проектов", "Специалисты", "k_ermek", "v_shevchenko"], ["Ногай Василий Дмитриевич", "Руководитель проекта", "Специалисты", "k_ermek", ""], ["Омаров Мереке Оразович", "Координатор проекта", "Специалисты", "k_ermek", ""], ["Оспанов Бакытжан Султангалиевич", "Начальник отдела снабжения", "Начальники", "k_ermek", ""], ["Рахимова Гульнур Акылбаевна", "Менеджер отдела снабжения", "Специалисты", "k_ermek", ""], ["Рахманов Канат Усенбаевич", "Оператор автогрейдера", "Специалисты", "k_ermek", ""], ["Рахматуллаев Хамид Акбаралиевич", "Лаборант", "Специалисты", "k_ermek", ""], ["Рахпанов Касымхан Алпысбайулы", "Начальник отдела снабжения", "Начальники", "k_ermek", ""], ["Рыбалкин Илья Геннадьевич", "Машинист экскаватора", "Специалисты", "k_ermek", ""], ["Рыбалкина Ольга Викторовна", "Подсобный рабочий", "Специалисты", "k_ermek", ""], ["Сағат Заңгар Дінмухамедұлы", "Подсобный рабочий", "Специалисты", "k_ermek", ""], ["Сағатов Нуртөре Дінмухамедұлы", "Учетчик", "Специалисты", "k_ermek", "v_shevchenko"], ["Садуакасов Орынбасар Ардақұлы", "машинист фрезы", "Специалисты", "k_ermek", ""], ["Салкенова Молдргоз Айдаркеновна", "Инженер ПТО", "Специалисты", "k_ermek", ""], ["Сапуанов Тельман Гайсинович", "Водитель Миксера", "Специалисты", "k_ermek", ""], ["Сейткапаров Аслан Жексебаевич", "Инженер ПТО", "Специалисты", "k_ermek", ""], ["Селин Илья Александрович", "Охранник", "Специалисты", "k_ermek", ""], ["Симаков Александр Николаевич", "Мастер участка", "Специалисты", "k_ermek", "v_shevchenko"], ["Сулейменов Алмаз Омурзакович", "Инженер по ОТ и ТБ", "Специалисты", "k_ermek", ""], ["Сыздыкова Ольга Васильевна", "уборщица помещений", "Специалисты", "k_ermek", ""], ["Таймуханбетов Серик Келмуханбетович", "Сторож", "Специалисты", "k_ermek", ""], ["Танкиев Серик Орунбасович", "Финансовый менеджер", "Специалисты", "k_ermek", ""], ["Танкиева Анар Нурболатовна", "Менеджер", "Специалисты", "k_ermek", ""], ["Тасимов Еркебулан Серикович", "Прораб (производитель работ)", "Специалисты", "k_ermek", ""], ["Тасимов Ислам Серикович", "Дорожный рабочий", "Специалисты", "k_ermek", ""], ["Таубаев Жалгасбай Ахылбаевич", "Дорожный рабочий", "Специалисты", "k_ermek", ""], ["Теберіков Мадияр Сардарбекұлы", "Помошник геодезиста", "Специалисты", "k_ermek", ""], ["Тен Виталий Юрьевич", "Юрист", "Специалисты", "k_ermek", ""], ["Тлеулесов Ануар Баянбекович", "Начальник дорожной лаборатории", "Специалисты", "k_ermek", "v_shevchenko"], ["Торебеков Ержигит Муратбекович", "Начальник участка по строительству дорог", "Специалисты", "k_ermek", ""], ["Тохсанбаев Танат Толейбекулы", "Водитель легкового автотранспррта", "Специалисты", "k_ermek", ""], ["Төлеуов Рустем Наурзбайұлы", "Машинист катка", "Специалисты", "k_ermek", ""], ["Төлеухан Алмаз Амантайұлы", "Юрист", "Специалисты", "k_ermek", ""], ["Уразметов Мухаммат Жиянбаевич", "Мастер участка", "Специалисты", "k_ermek", "v_shevchenko"], ["Утегенов Даулет Мурзагалиевич", "Геодезист", "Специалисты", "k_ermek", "v_shevchenko"], ["Утельбаева Динара Бауржановна", "Менеджер по развитию", "Специалисты", "k_ermek", ""], ["Хусаинов Алмас Абдулхасенович", "и.о. начальника участка", "Специалисты", "k_ermek", "v_shevchenko"], ["Шаймерденов Зейнур Куснуллаевич", "Водитель Миксера", "Специалисты", "k_ermek", ""], ["Шалманов Бауыржан Талапович", "Начальник участка", "Специалисты", "k_ermek", ""], ["Шарипов Амангельди Нургабылович", "Начальник участка", "Специалисты", "k_ermek", ""], ["Шәріпбай Ақкенже Шәріпбайқызы", "Инженер ПТО", "Специалисты", "k_ermek", ""], ["Шевченко Владимир Викторович", "Заместитель директора по строительству", "Начальники", "k_ermek", ""], ["Шишкин Юрий Геннадьевич", "Производитель работ", "Специалисты", "k_ermek", "v_shevchenko"], ["Шіркінбай Алтынбек Еркінбекұлы", "Машинист экскаватора", "Специалисты", "k_ermek", ""], ["Шохшин Бекзат Сейсембекович", "Водитель легкового автотранспррта", "Специалисты", "k_ermek", ""], ["Шохшин Жандос Сарсенбекович", "Директор", "Руководство", "k_ermek", ""], ["Шохшина Айзат Жексенкуловна", "Бухгалтер", "Специалисты", "k_ermek", ""], ["Юкасканов Бауыржан Бекенович", "Машинист бульдозера", "Специалисты", "k_ermek", ""], ["Альжанов Жусуп Эрбатырович", "Водитель автобуса", "Специалисты", "k_ermek", ""], ["Аслан-оглы Рашид Асланович", "Оператор буровой установки", "Оператор", "k_ermek", ""], ["Аслан-оглы Хусейн Асланович", "Помощник оператора буровой установки", "Оператор", "k_ermek", ""], ["Аубакиров Ансаган Казанбаевич", "Оператор асфальтоукладчика", "Специалисты", "k_ermek", ""], ["Аубакиров Бекзат Берикович", "Оператор асфальтоукладчика", "Специалисты", "k_ermek", ""], ["Әбілкаиров Нұрбек Бейсенбайұлы", "Оператор асфальтоукладчика", "Специалисты", "k_ermek", ""], ["Байтасов Турар Керимбайулы", "Водитель грузового автомобиля", "Специалисты", "k_ermek", ""], ["Бедельбаев Канат Рафикович", "Водитель грузового автомобиля Тонар", "Специалисты", "k_ermek", ""], ["Безлер Евгений Викторович", "Водитель грузового автомобиля", "Специалисты", "k_ermek", ""], ["Беккалиев Сагындык Султанович", "Водитель грузового автомобиля Тонар", "Специалисты", "k_ermek", ""], ["Бекмагамбетов Казиз Турсунович", "Водитель грузового автомобиля", "Специалисты", "k_ermek", ""], ["Боярский Антон Петрович", "Машинист катка", "Специалисты", "k_ermek", ""], ["Бурнашов Виктор Сергеевич", "Водитель грузового автомобиля", "Специалисты", "k_ermek", ""], ["Винокуров Владимир Васильевич", "Водитель манипулятора", "Специалисты", "k_ermek", ""], ["Ескараев Нурлан Дуйсенгазиевич", "Водитель грузового автомобиля", "Специалисты", "k_ermek", ""], ["Ефименко Николай Николаевич", "Водитель грузового автомобиля Самосвал", "Специалисты", "k_ermek", ""], ["Избасаров Бауржан Тыништыкович", "Водитель грузового автомобиля", "Специалисты", "k_ermek", ""], ["Избасаров Канат Тынштыкпаевич", "Механик", "Специалисты", "k_ermek", ""], ["Илгамов Наил Нагимзянович", "Водитель грузового автомобиля Самосвал", "Специалисты", "k_ermek", ""], ["Искаков Ерлан Муратович", "Специалист отдела снабжения", "Специалисты", "k_ermek", ""], ["Карин Канат Асланович", "Диспетчер", "Специалисты", "k_ermek", ""], ["Кармажаков Сергей Львович", "Водитель грузового автомобиля", "Тралист", "k_ermek", ""], ["Кисамиденов Кожахмет Рахметоллаевич", "Оператор асфальтоукладчика", "Специалисты", "k_ermek", ""], ["Комар Владислав Юрьевич", "Слесарь", "Специалисты", "k_ermek", ""], ["Косов Асет Суюндыкович", "Водитель грузового автомобиля", "Специалисты", "k_ermek", ""], ["Крыкбаев Талимжан Амантаевич", "менеджер отдела механизации", "Специалисты", "k_ermek", ""], ["Кульсаринов Куаныш Мажитович", "Водитель грузового автомобиля Тонар", "Специалисты", "k_ermek", ""], ["Кумакбаев Амангильды Калиевич", "Водитель грузового автомобиля", "Тралист", "k_ermek", ""], ["Кучеренков Игорь Викторович", "Водитель грузового автомобиля", "Специалисты", "k_ermek", ""], ["Қасенбек Нұрбол", "оператор погрузчика", "Специалисты", "k_ermek", ""], ["Қинаят Жалғас Асхатұлы", "Машинист катка", "Специалисты", "k_ermek", ""], ["Маргун Валентина Васильевна", "медицинская сестра", "Специалисты", "k_ermek", ""], ["Машенов Бауыржан Джуматаевич", "Водитель грузового автомобиля Тонар", "Специалисты", "k_ermek", ""], ["Мельников Вадим Андреевич", "Оператор буровой установки", "Оператор", "k_ermek", ""], ["Мухаев Нурали Турсунбаевич", "Водитель грузового автомобиля", "Специалисты", "k_ermek", ""], ["Осимов Серикбек Оспанович", "Водитель грузового автомобиля", "Специалисты", "k_ermek", ""], ["Өтепберген Абзал Есқожаұлы", "Руководитель транспортной логистики", "Специалисты", "k_ermek", ""], ["Рысбаев Бекзатгали Абдирахимбаевич", "Водитель грузового автомобиля Самосвал", "Специалисты", "k_ermek", ""], ["Садыбеков Аскар Чапаевич", "Водитель грузового автомобиля", "Специалисты", "k_ermek", ""], ["Сатпеков Ансаган Ерсинович", "Машинист катка", "Специалисты", "k_ermek", ""], ["Сериков Азамат Аскарович", "Механик", "Специалисты", "k_ermek", ""], ["Серікбол Ерасыл Еркінұлы", "Машинист катка", "Специалисты", "k_ermek", ""], ["Сизихин Аркадий Валериевич", "Машинист погрузчика", "Специалисты", "k_ermek", ""], ["Сулейменов Жасулан Муратович", "Главный бухгалтер", "Начальники", "k_ermek", ""], ["Текебаев Данияр Кайратович", "Оператор асфальтоукладчика", "Специалисты", "k_ermek", ""], ["Тлеубаев Арман Азаматұлы", "Оператор асфальтоукладчика", "Специалисты", "k_ermek", ""], ["Токин Ислам Асылбекович", "Машинист катка", "Специалисты", "k_ermek", ""], ["Тукеев Асхат Амангельдаевич", "Машинист катка", "Специалисты", "k_ermek", ""], ["Тылик Константин Константинович", "Водитель грузового автомобиля", "Специалисты", "k_ermek", ""], ["Чимирюк Виктор Николаевич", "Водитель грузового автомобиля Самосвал", "Специалисты", "k_ermek", ""], ["Чимирюк Николай Иванович", "Водитель топливозаправщика", "Специалисты", "k_ermek", ""], ["Шаруда Николай Николаевич", "Водитель грузового автомобиля", "Специалисты", "k_ermek", ""], ["Шойбалсан Бәйдібек Талғатұлы", "Водитель грузового автомобиля Самосвал", "Специалисты", "k_ermek", ""], ["Шумилов Александр Владимирович", "Водитель автобуса", "Специалисты", "k_ermek", ""], ["Щучкин Александр Владимирович", "Водитель грузового автомобиля", "Тралист", "k_ermek", ""]];
+const hrEmployeeName_ = v=>String(v||'').normalize('NFC').replace(/\s+/g,' ').trim().toLocaleLowerCase('ru-RU');
+const hrDeputyEmployeeNames_ = [...new Set(hrEmployeeDirectory_.filter(r=>r[4]==='v_shevchenko').map(r=>hrEmployeeName_(r[0])))];
+const hrDeputyCanSee_ = name=>hrDeputyEmployeeNames_.includes(hrEmployeeName_(name));
+function hrDirectoryRecord_(b){
+ const matches=hrEmployeeDirectory_.filter(r=>hrEmployeeName_(r[0])===hrEmployeeName_(b.employee)
+  &&hrEmployeeName_(r[1])===hrEmployeeName_(b.position)&&hrEmployeeName_(r[2])===hrEmployeeName_(b.category));
+ if(!matches.length)throw Object.assign(new Error('Выберите сотрудника и его должность из актуального списка'),{status:400});
+ return matches[0];
+}
+
+function hrTripValidatedData_(b){
+  const entry=hrDirectoryRecord_(b);
+  b={...b,employee:entry[0],position:entry[1],category:entry[2]};
   const employee=hrRequired_(b.employee,'employee');
   const position=hrRequired_(b.position,'position');
   const category=hrRequired_(b.category,'category');
@@ -18437,7 +19413,7 @@ app.post('/hr/trips',hrApiGuard_,async(req,res)=>{
   const d1=new Date(from+'T00:00:00Z'),d2=new Date(to+'T00:00:00Z');
   if(!iso.test(from)||!iso.test(to)||Number.isNaN(d1.getTime())||Number.isNaN(d2.getTime())||d1.toISOString().slice(0,10)!==from||d2.toISOString().slice(0,10)!==to||d2<d1)throw Object.assign(new Error('Неверный период командировки'),{status:400});
   const periodDays=Math.round((d2-d1)/86400000)+1;
-  const days=b.days_count===''||b.days_count==null?periodDays:Number(b.days_count);
+  const days=periodDays;
   const overnight=cleanedStays.reduce((n,x)=>n+x.nights,0);
   if(!Number.isInteger(days)||days<1||days>366||!Number.isInteger(overnight)||overnight<0||overnight>days)
     throw Object.assign(new Error('Неверное количество суток или дней проживания'),{status:400});
@@ -18446,7 +19422,7 @@ app.post('/hr/trips',hrApiGuard_,async(req,res)=>{
   // Проживание предварительно считаем по ночам, а суточные — по календарным дням.
   const baseRate=4325;
   // Категории и типы городов строго по формулам кадровой Google-таблицы.
-  const categoryKey=/руковод/i.test(category)?'leader':/началь/i.test(category)?'head':/специал/i.test(category)?'specialist':null;
+  const categoryKey=/^(оператор|тралист)$/i.test(category)?'specialist':/руковод/i.test(category)?'leader':/началь/i.test(category)?'head':/специал/i.test(category)?'specialist':null;
   const dailyCoefficients={leader:4,head:3,specialist:2};
   const hotelCoefficients={leader:{major:10,regional:7,district:5,rural:3},
     head:{major:7,regional:4,district:4,rural:3},
@@ -18458,12 +19434,23 @@ app.post('/hr/trips',hrApiGuard_,async(req,res)=>{
       throw Object.assign(new Error('Неверная сумма: '+label),{status:400});
     return Math.round(value*100)/100;
   };
-  const dailyRate=baseRate*dailyCoefficients[categoryKey];
+  const dailyRate=baseRate*(/^(оператор|тралист)$/i.test(category)?4:dailyCoefficients[categoryKey]);
   const perDiem=days*dailyRate;
   const lodging=cleanedStays.reduce((sum,x)=>sum+x.nights*baseRate*hotelCoefficients[categoryKey][x.type],0);
 
   if(days>366)throw Object.assign(new Error('Период превышает 366 дней'),{status:400});
   const parts=destination.split(',');const city=parts.shift().trim();const country=parts.join(',').trim()||'Казахстан';
+  return {employee,position,category,legal,city,country,cityType,from,to,purpose,days,dailyRate,perDiem,lodging,route,overnight,cleanedStays};
+}
+
+app.post('/hr/trips',hrApiGuard_,async(req,res)=>{
+ const client=await pool.connect();
+ try{
+  const user=await getAuthenticatedFtUser(req,client);
+  if(!user)throw Object.assign(new Error('HR_SESSION_REQUIRED'),{status:401});
+  const b=req.body||{},login=hrLogin_(user.login);
+  if(b.login && hrLogin_(b.login)!==login)throw Object.assign(new Error('HR_SESSION_REQUIRED'),{status:403});
+  const {employee,position,category,legal,city,country,cityType,from,to,purpose,days,dailyRate,perDiem,lodging,route,overnight,cleanedStays}=hrTripValidatedData_(b);
   await client.query('BEGIN');
   // В форме оставлены только поля Google Формы. Старые колонки в БД
   // сохраняются для совместимости с историческими заявками.
@@ -18480,251 +19467,1043 @@ app.post('/hr/trips',hrApiGuard_,async(req,res)=>{
   res.status(201).json({success:true,id:after.rows[0].request_no});
  }catch(e){try{await client.query('ROLLBACK')}catch(_){}hrError_(res,e)}finally{client.release()}
 });
-app.post('/hr/trips/review',hrApiGuard_,async(req,res)=>{
+// Инициатор может отозвать только свою ещё не подписанную заявку.
+app.post('/hr/trips/withdraw',hrApiGuard_,async(req,res)=>{
  const client=await pool.connect();
  try{
-  const b=req.body||{},login=hrLogin_(b.login),id=hrClean_(b.id,80),decision=hrClean_(b.decision,20),comment=hrClean_(b.comment,1000);
-  if(login!=='k_ermek')throw Object.assign(new Error('Только директор может согласовать'),{status:403});
-  if(decision==='approve')throw Object.assign(new Error('Согласование заменено подписью ЭЦП'),{status:409});
-  if(!['reject'].includes(decision))throw Object.assign(new Error('Недопустимое действие'),{status:400});
-  if(decision==='reject'&&!comment)throw Object.assign(new Error('Укажите причину отказа'),{status:400});
-  const next=decision==='approve'?'approved':'rejected';
+  const user=await getAuthenticatedFtUser(req,client);
+  const login=hrLogin_(user && user.login);
+  if(!login)throw Object.assign(new Error('Войдите в Service NS заново'),{status:401});
+  const id=hrClean_((req.body||{}).id,80);
+  if(!/^\d+$/.test(id))throw Object.assign(new Error('Неверный номер заявки'),{status:400});
   await client.query('BEGIN');
-  const updated=await client.query(`UPDATE hr.trip_requests SET status=$1,director_decided_at=now(),director_comment=$2,director_login=$4,updated_at=now()
-    WHERE request_no=$3 AND status='submitted' RETURNING id`,[next,comment,id,login]);
-  if(updated.rowCount!==1)throw Object.assign(new Error('Заявка не найдена или уже обработана'),{status:409});
-  await client.query(`INSERT INTO hr.trip_approval_log(trip_id,actor_login,action,previous_status,new_status,comment_text)
-    VALUES($1,$2,$3,'submitted',$4,$5)`,[updated.rows[0].id,login,decision==='approve'?'approved':'rejected',next,comment]);
-  await client.query('COMMIT');res.json({success:true,status:hrStatusLabel_(next)});
+  // UPDATE блокирует строку: одновременное подписание и отзыв не могут пройти оба.
+  const updated=await client.query(`UPDATE hr.trip_requests
+    SET status='cancelled',updated_at=now()
+    WHERE request_no=$1 AND lower(btrim(created_by_login))=$2
+      AND status='submitted' AND director_decided_at IS NULL
+    RETURNING id`,[id,login]);
+  if(updated.rowCount!==1)throw Object.assign(new Error('Можно отозвать только свою заявку, которая ещё не подписана и не обработана'),{status:409});
+  await client.query(`INSERT INTO hr.trip_approval_log
+    (trip_id,actor_login,action,previous_status,new_status,comment_text)
+    VALUES($1,$2,'withdraw','submitted','cancelled','Заявка отозвана инициатором')`,[updated.rows[0].id,login]);
+  await client.query('COMMIT');
+  res.json({success:true,status:hrStatusLabel_('cancelled')});
  }catch(e){try{await client.query('ROLLBACK')}catch(_){}hrError_(res,e)}finally{client.release()}
 });
 
 
-// ============================================================
-// HR: окончательная версия приказа для подписания ЭЦП.
-// Финальный PDF фиксируется в таблице до подписания; архив и доверие пока требуют доработки.
-// Требует npm package `pdfkit` и кириллический TTF в ОС Render.
-// ============================================================
-
-async function hrBuildOrderPdf_(r,id){
-  let PDFDocument;
-  try{PDFDocument=require('pdfkit')}catch(e){throw Object.assign(new Error('На Render установите пакет pdfkit'),{status:503})}
-  const fs=require('fs');
-  const fontCandidates=[process.env.HR_PDF_FONT_TTF,
-    '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
-    '/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf'].filter(Boolean);
-  const font=fontCandidates.find(x=>fs.existsSync(x));
-  if(!font)throw Object.assign(new Error('Не найден кириллический TTF. Задайте HR_PDF_FONT_TTF'),{status:503});
-  const doc=new PDFDocument({size:'A4',margin:55,info:{Title:'Приказ о командировке '+id,Author:'Service NS'}});
-  const chunks=[];
-  doc.on('data',chunk=>chunks.push(chunk));
-  const complete=new Promise((resolve,reject)=>{doc.on('end',()=>resolve(Buffer.concat(chunks)));doc.on('error',reject)});
-  doc.font(font);
-  const val=v=>String(v??'').trim()||'—';
-  const dt=d=>d instanceof Date?d.toISOString().slice(0,10):String(d||'').slice(0,10);
-  const formatDate=d=>{const a=dt(d).split('-');return a.length===3?a.reverse().join('.'):val(d)};
-  const money=v=>new Intl.NumberFormat('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2}).format(Number(v||0))+' тенге';
-  const stays=Array.isArray(r.lodging_stays)?r.lodging_stays:[];
-  const locNames={major:'Города республиканского значения',regional:'Областные центры / города областного значения',district:'Районные центры / города районного значения (включая Боровое)',rural:'Сельские населённые пункты'};
-  doc.fontSize(10).text(val(r.legal_entity),{align:'right'});
-  doc.moveDown(2).fontSize(15).text('ПРИКАЗ',{align:'center'});
-  doc.fontSize(10).text('о направлении в служебную командировку',{align:'center'}).moveDown(2);
-  doc.text('Номер приказа: '+val(r.request_no));
-  doc.text('Дата приказа: '+formatDate(r.created_at));
-  doc.moveDown().fontSize(11).text('Направить в служебную командировку: '+val(r.employee_name));
-  doc.text('Должность: '+val(r.job_title));
-  doc.text('Период: с '+formatDate(r.date_from)+' по '+formatDate(r.date_to));
-  doc.text('Количество суток: '+val(r.days_count));
-  doc.text('Маршрут: '+val(r.travel_route||r.destination_city));
-  doc.moveDown().text('Цель командировки: '+val(r.purpose));
-  doc.moveDown().text('Места пребывания и проживание:');
-  if(stays.length)stays.forEach((s,i)=>doc.fontSize(9).text((i+1)+'. '+val(s.city)+' — '+val(locNames[s.type]||s.type)+', '+Number(s.nights||0)+' ноч.'));
-  else doc.fontSize(9).text(val(r.destination_city)+' — '+val(r.lodging_days)+' ноч.');
-  doc.moveDown().fontSize(10).text('Расчёт по заявке:');
-  doc.text('Суточные: '+money(r.per_diem_amount));
-  doc.text('Проживание: '+money(r.lodging_amount));
-  doc.text('Итого: '+money(r.total_amount));
-  doc.moveDown(2).text('Подписант: уполномоченное лицо организации.');
-  doc.end();
-  const pdf=await complete;
-  return pdf;
-}
-
-app.get('/hr/trips/order-pdf', hrApiGuard_, async (req,res)=>{
+// Только кадровик h_r: изменение данных без изменения автора и статуса.
+app.post('/hr/trips/update',hrApiGuard_,async(req,res)=>{
+ const client=await pool.connect();
  try{
-  const login=hrLogin_(req.query.login), id=hrClean_(req.query.id,80);
-  if(!login || !id)throw Object.assign(new Error('Укажите заявку и логин'),{status:400});
-  const result=await pool.query('SELECT * FROM hr.trip_requests WHERE request_no=$1 LIMIT 1',[id]);
-  if(!result.rows.length)throw Object.assign(new Error('Заявка не найдена'),{status:404});
-  const r=result.rows[0];
-  if(login!=='k_ermek' && hrLogin_(r.employee_login)!==login)
-    throw Object.assign(new Error('Нет доступа к приказу'),{status:403});
-  if(!['submitted','approved','signing','signed'].includes(r.status))
-    throw Object.assign(new Error('PDF недоступен для этой заявки'),{status:409});
-  // Первый просмотр фиксирует окончательный PDF, затем этот же PDF уходит в NCALayer.
-  let existing=await pool.query('SELECT * FROM hr.trip_order_signature_jobs WHERE trip_request_id=$1',[r.id]);
-  if(!existing.rowCount || (existing.rows[0].sign_status==='prepared' && !existing.rows[0].cms_bytes)){
-    const finalPdf=await hrBuildOrderPdf_(r,id);
-    existing=await pool.query(`INSERT INTO hr.trip_order_signature_jobs(trip_request_id,pdf_bytes,pdf_sha256,sign_status)
-      VALUES($1,$2,$3,'frozen_pending_signature')
-      ON CONFLICT(trip_request_id) DO UPDATE SET
-        pdf_bytes=EXCLUDED.pdf_bytes,pdf_sha256=EXCLUDED.pdf_sha256,
-        sign_status='frozen_pending_signature',updated_at=now()
-      WHERE hr.trip_order_signature_jobs.cms_bytes IS NULL
-        AND hr.trip_order_signature_jobs.sign_status='prepared'
-      RETURNING *`,[r.id,finalPdf,hrSigCrypto_.createHash('sha256').update(finalPdf).digest('hex')]);
-    if(!existing.rowCount)existing=await pool.query('SELECT * FROM hr.trip_order_signature_jobs WHERE trip_request_id=$1',[r.id]);
-  }
-  if(!existing.rowCount || !existing.rows[0].pdf_bytes)throw Object.assign(new Error('PDF отсутствует'),{status:409});
-  const pdf=existing.rows[0].pdf_bytes;
-  res.set('Cache-Control','no-store');
-  return res.json({success:true,filename:'HR_Order_'+String(id).replace(/[^a-zA-Z0-9_-]/g,'_')+'.pdf',base64:pdf.toString('base64')});
- }catch(e){hrError_(res,e)}
+  const user=await getAuthenticatedFtUser(req,client);
+  if(!user||hrLogin_(user.login)!=='h_r')
+    throw Object.assign(new Error('Редактирование доступно только кадровику h_r'),{status:403});
+  const b=req.body||{},id=hrClean_(b.id,80);
+  if(!/^\d+$/.test(id))throw Object.assign(new Error('Неверный номер заявки'),{status:400});
+  const {employee,position,category,legal,city,country,cityType,from,to,purpose,days,dailyRate,perDiem,lodging,route,overnight,cleanedStays}=hrTripValidatedData_(b);
+  await client.query('BEGIN');
+  const found=await client.query('SELECT * FROM hr.trip_requests WHERE request_no=$1 FOR UPDATE',[id]);
+  const trip=found.rows[0];
+  if(!trip)throw Object.assign(new Error('Заявка не найдена'),{status:404});
+  if(!['draft','submitted','rejected','cancelled'].includes(trip.status)||trip.order_pdf_url)
+    throw Object.assign(new Error('После подписания изменение данных запрещено'),{status:409});
+  const currentTime=new Date(trip.updated_at||trip.created_at).getTime();
+  const expectedTime=new Date(b.expected_updated_at).getTime();
+  if(!Number.isFinite(expectedTime)||expectedTime!==currentTime)
+    throw Object.assign(new Error('Заявка уже изменена. Обновите список и откройте её заново'),{status:409});
+  await client.query(`UPDATE hr.trip_requests SET
+    employee_name=$2,job_title=$3,employee_category=$4,legal_entity=$5,
+    destination_city=$6,destination_country=$7,city_category=$8,date_from=$9::date,date_to=$10::date,
+    purpose=$11,days_count=$12,daily_rate=$13,per_diem_amount=$14,lodging_amount=$15,
+    total_amount=$16,travel_route=$17,lodging_days=$18,lodging_stays=$19::jsonb,updated_at=now()
+    WHERE id=$1`,[trip.id,employee,position,category,legal,city,country,cityType,from,to,purpose,
+     days,dailyRate,perDiem,lodging,perDiem+lodging+Number(trip.travel_amount||0)+Number(trip.other_amount||0),route,overnight,JSON.stringify(cleanedStays)]);
+  await client.query(`INSERT INTO hr.trip_approval_log
+    (trip_id,actor_login,action,previous_status,new_status,comment_text)
+    VALUES($1,$2,'edit',$3,$3,'Данные заявки изменены кадровиком до подписания')`,[trip.id,user.login,trip.status]);
+  await client.query('COMMIT');
+  res.json({success:true,id:id});
+ }catch(e){try{await client.query('ROLLBACK')}catch(_){}hrError_(res,e)}finally{client.release()}
 });
 
 
-// TEST-PHASE: attached CMS with encapsulated frozen PDF bytes.
-// OpenSSL -noverify validates cryptographic binding only. PKI trust/CRL/OCSP,
-// signing authority and authenticated user sessions are NOT implemented.
-const hrSigCrypto_=require('crypto');
-async function hrSigVerifyAttached_(cms,pdf){
-  // Fail closed: no approval unless the signed, embedded PDF equals the frozen PDF.
-  // KalkanCrypt extension installed in the same Docker container as Node.js.
-  const fs=require('fs/promises'),os=require('os'),path=require('path');
-  const {spawn}=require('child_process');
-  if (!Buffer.isBuffer(cms)||!Buffer.isBuffer(pdf)) return {ok:false,error:'MISSING_BINARY'};
-  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'hr-cms-'));
-  try {
-    const cmsPath=path.join(dir,'input.p7m'),pdfPath=path.join(dir,'frozen.pdf');
-    await fs.writeFile(cmsPath,cms,{mode:0o600});
-    await fs.writeFile(pdfPath,pdf,{mode:0o600});
-    const check=await new Promise(resolve=>{
-      const args=['-d','extension=/opt/kalkan/kalkancrypt.so',
-        '/app/kalkan/kalkan_verify_worker.php',cmsPath,pdfPath];
-      const child=spawn('php',args,{stdio:['ignore','pipe','pipe'],timeout:30000});
-      let stdout='',stderr='';let completed=false;
-      function finish(payload){if(!completed){completed=true;resolve(payload)}}
-      child.stdout.on('data',chunk=>{stdout+=chunk.toString();if(stdout.length>16000)child.kill()});
-      child.stderr.on('data',chunk=>{stderr+=chunk.toString();if(stderr.length>16000)child.kill()});
-      child.on('error',()=>finish({ok:false,reason:'PHP_UNAVAILABLE'}));
-      child.on('close',code=>{
-        const last=stdout.trim().split(/\r?\n/).pop()||'';
-        try {
-          const obj=JSON.parse(last);
-          finish(code===0?obj:{ok:false,reason:obj.reason||'KALKAN_FAILED'});
-        }catch(_){finish({ok:false,reason:'KALKAN_BAD_RESULT'})}
-      });
-    });
-    if(check.ok!==true) return {ok:false,error:check.reason||'KALKAN_FAILED'};
-    // Login-based signing access is checked by hrSignSessionDirector_ from a
-    // verified server-side session. This fingerprint is diagnostic only;
-    // identity, organization and signing authority are NOT confirmed here.
-    const actual=String(check.signer_cert_sha256||'').trim().toLowerCase();
-    return {
-      ok:true,
-      error:'',
-      signer_cert_sha256:/^[0-9a-f]{64}$/.test(actual)?actual:null
-    };
-  }finally {await fs.rm(dir,{recursive:true,force:true})}
+// Необязательное согласование Шевченко: статус submitted сохраняется.
+// Подпись k_ermek никогда не зависит от этого согласования.
+app.post('/hr/trips/deputy-approve',hrApiGuard_,async(req,res)=>{
+ const client=await pool.connect();
+ try{
+  const user=await getAuthenticatedFtUser(req,client);
+  if(!user||hrLogin_(user.login)!=='v_shevchenko')
+    throw Object.assign(new Error('Согласование доступно только v_shevchenko'),{status:403});
+  const id=hrClean_((req.body||{}).id,80);
+  if(!/^\d+$/.test(id))throw Object.assign(new Error('Неверный номер заявки'),{status:400});
+  await client.query('BEGIN');
+  const q=await client.query('SELECT * FROM hr.trip_requests WHERE request_no=$1 FOR UPDATE',[id]);
+  const trip=q.rows[0];
+  if(!trip||!hrDeputyCanSee_(trip.employee_name))throw Object.assign(new Error('Нет доступа к этой заявке'),{status:403});
+  if(trip.status!=='submitted'||trip.director_decided_at)
+    throw Object.assign(new Error('Согласование возможно только до подписания, пока заявка ожидает подписи'),{status:409});
+  const latest=await client.query(`SELECT action FROM hr.trip_approval_log
+    WHERE trip_id=$1 AND action IN ('deputy_approve','edit','withdraw')
+    ORDER BY occurred_at DESC,id DESC LIMIT 1`,[trip.id]);
+  if(latest.rows[0]?.action!=='deputy_approve'){
+   await client.query(`INSERT INTO hr.trip_approval_log(trip_id,actor_login,action,previous_status,new_status,comment_text)
+    VALUES($1,$2,'deputy_approve','submitted','submitted','Согласовано Шевченко. Подпись директора независима')`,[trip.id,user.login]);
+  }
+  await client.query('COMMIT');
+  res.json({success:true,deputy_approved:true});
+ }catch(e){try{await client.query('ROLLBACK')}catch(_){}hrError_(res,e)}finally{client.release()}
+});
+
+app.post('/hr/trips/review',hrApiGuard_,async(req,res)=>{
+ const client=await pool.connect();
+ try{
+  const b=req.body||{}, id=hrClean_(b.id,80),decision=hrClean_(b.decision,20),comment=hrClean_(b.comment,1000);
+  // Проверяем реальную сессию Render, а не логин из URL / тела запроса.
+  const user=await getAuthenticatedFtUser(req,client);
+  if(!user||hrLogin_(user.login)!=='k_ermek')
+    throw Object.assign(new Error('Требуется вход в систему под k_ermek'),{status:403});
+  if(!['sign','reject'].includes(decision))throw Object.assign(new Error('Недопустимое действие'),{status:400});
+  if(decision==='reject'&&!comment)throw Object.assign(new Error('Укажите причину отказа'),{status:400});
+  if(!/^\d+$/.test(id))throw Object.assign(new Error('Неверный номер заявки'),{status:400});
+  const next=decision==='sign'?'signed':'rejected';
+  await client.query('BEGIN');
+  const updated=await client.query(`UPDATE hr.trip_requests
+    SET status=$1,director_decided_at=now(),director_comment=$2,director_login=$4,updated_at=now()
+    WHERE request_no=$3 AND status='submitted'
+    RETURNING id,director_decided_at`,[next,comment||null,id,user.login]);
+  if(updated.rowCount!==1)throw Object.assign(new Error('Заявка не найдена или уже обработана'),{status:409});
+  await client.query(`INSERT INTO hr.trip_approval_log(trip_id,actor_login,action,previous_status,new_status,comment_text)
+    VALUES($1,$2,$3,'submitted',$4,$5)`,[updated.rows[0].id,user.login,decision,next,comment||null]);
+  await client.query('COMMIT');
+  res.json({success:true,status:hrStatusLabel_(next),director_login:user.login,
+    director_decided_at:updated.rows[0].director_decided_at});
+ }catch(e){try{await client.query('ROLLBACK')}catch(_){}hrError_(res,e)}finally{client.release()}
+});
+
+// ============================================================
+
+
+// =====================================================
+
+// =====================================================
+// LOCAL HR: кадровик -> финальный PDF Drive -> ФТ -> пул -> Реестр.
+// Отдельно от KEDO. Кнопка директора = внутреннее подтверждение, НЕ ЭЦП.
+// =====================================================
+const hrOrderFolderId_ = String(process.env.GOOGLE_DRIVE_FOLDER_ID || '').trim();
+const hrOrderEsc_ = v => String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function hrOrderDate_(d) {
+  const x=String(d instanceof Date?d.toISOString().slice(0,10):d||'').slice(0,10);
+  return /^\d{4}-\d\d-\d\d$/.test(x)?x.slice(8)+'.'+x.slice(5,7)+'.'+x.slice(0,4):x;
 }
-// Критические маршруты ЭЦП требуют существующую серверную сессию (Bearer).
-// HR_API_KEY один не подтверждает личность: клиентский login больше не используется.
-// Доступ имеет только k_ermek по серверной сессии. Владелец ЭЦП ТОО,
-// БИН и полномочия подписанта здесь НЕ удостоверяются и требуют
-// отдельной проверки перед окончательным юридическим статусом.
-async function hrSignSessionDirector_(req,res,next){
+function hrOrderDateValid_(value){
+ if(!/^\d{4}-\d{2}-\d{2}$/.test(value)||Number(value.slice(0,4))<1)return false;
+ const parsed=new Date(value+'T00:00:00Z');
+ return Number.isFinite(parsed.getTime())&&parsed.toISOString().slice(0,10)===value;
+}
+function hrOrderDefaultNumber_(r){
+  const year=String(r.created_at instanceof Date?r.created_at.toISOString():r.created_at||new Date().toISOString()).slice(0,4);
+  return 'КМ-'+year+'-'+String(r.request_no).padStart(6,'0');
+}
+function hrOrderHtml_(r,orderNo,orderDate){
+ const e=hrOrderEsc_,n=v=>Number(v||0).toLocaleString('ru-RU',{minimumFractionDigits:0,maximumFractionDigits:2});
+ const stays=Array.isArray(r.lodging_stays)?r.lodging_stays:[];
+ const types={major:'город республиканского значения (тип 1)',regional:'город областного значения (тип 2)',district:'районный центр (тип 3)',rural:'сельский населённый пункт (тип 4)'};
+ const placeRows=stays.map(x=>'<li>'+e(x.city)+' — '+e(types[x.type]||x.type)+' — '+e(x.nights)+' ночей</li>').join('');
+ const org=String(r.legal_entity||'').trim();
+ const isHome=/жилой\s*дом/i.test(org);
+ const head=isHome
+  ? '<div style="text-align:center;font-size:11px"><b><span class="hr-company-name">«СК Жилой дом»</span> Жауапкершілігі Шектеулі Серіктестігі</b><br><b>Товарищество с ограниченной ответственностью <span class="hr-company-name">«СК Жилой дом»</span></b></div>'
+  : '<div style="text-align:center;font-size:11px"><b><span class="hr-company-name">«СЕрВИС НС»</span> Жауапкершілігі Шектеулі Серіктестігі</b><br><b>Товарищество с ограниченной ответственностью <span class="hr-company-name">«СЕрВИС НС»</span></b></div>';
+ return '<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{font-family:Arial,sans-serif;color:#171717;font-size:12pt;line-height:1.45;margin:45px 50px}.hr-company-name{font-family:Georgia,"Times New Roman",serif;font-size:15px;font-weight:800;letter-spacing:.3px}h2{text-align:center;font-size:15pt;margin:36px 0 2px}h3{text-align:center;font-size:12pt;margin:0 0 30px}p{margin:9px 0}li{margin:4px 0}</style></head><body>'+head+
+ '<h2>ПРИКАЗ</h2><h3>«О направлении в служебную командировку»</h3><p>Номер приказа: <b>'+e(orderNo)+'</b><br>Дата приказа: <b>'+hrOrderDate_(orderDate)+'</b></p>'+
+ '<p>В соответствии со статьёй 127 Трудового кодекса Республики Казахстан и в связи с производственной необходимостью, <b>ПРИКАЗЫВАЮ:</b></p>'+
+ '<p><b>1) Направить в служебную командировку:</b></p><p>Ф.И.О.: '+e(r.employee_name)+'<br>Должность: '+e(r.job_title)+'<br>Тип должности: '+e((()=>{const c=String(r.employee_category||'').trim();return c==='Начальники'?'Начальники структурных подразделений (заместители директора, начальники отделов)':c==='Руководство'?'Руководство (директор, исполнительный директор)':c})())+'<br>Период: с '+hrOrderDate_(r.date_from)+' по '+hrOrderDate_(r.date_to)+'<br>Количество дней: '+e(r.days_count)+'<br>Маршрут: '+e(r.travel_route)+'<br>Цель командировки: '+e(r.purpose)+'</p>'+
+ '<p>Места пребывания и проживания:</p><ul>'+placeRows+'</ul>'+
+ '<p><b>2) Отделу бухгалтерии произвести выплаты в общей сумме '+n(r.total_amount)+' тенге, в том числе:</b></p><ul><li>Суточные: '+n(r.per_diem_amount)+' тенге</li><li>Расходы по найму жилого помещения: '+n(r.lodging_amount)+' тенге</li></ul>'+
+ '<p>Основание: заявка работника на командирование.</p><p style="margin-top:38px">Управляющий директор &nbsp;&nbsp;&nbsp;&nbsp; Касенов Е.Е.</p>'+
+ '<p style="font-size:9px;color:#555">Согласовано в системе Service NS пользователем '+e(r.director_login)+' '+e(r.director_decided_at?new Date(r.director_decided_at).toLocaleString('ru-RU',{timeZone:'Asia/Almaty'}):'')+'. Электронная цифровая подпись (ЭЦП) отсутствует.</p></body></html>';
+}
+async function hrDriveJson_(url,opts,code){const r=await fetch(url,{...opts,redirect:'error',signal:AbortSignal.timeout(65000)});if(!r.ok)throw new Error(code+'_HTTP_'+r.status);return r.json()}
+async function hrDriveMultipart_(token,name,mimeType,content,asMimeType,parent){
+ const b='hr_'+crypto.randomBytes(12).toString('hex');
+ const meta={name,mimeType:asMimeType||mimeType};if(parent)meta.parents=[parent];
+ const bytes=Buffer.isBuffer(content)?content:Buffer.from(content,'utf8');
+ const body=Buffer.concat([Buffer.from('--'+b+'\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'+JSON.stringify(meta)+'\r\n--'+b+'\r\nContent-Type: '+mimeType+'\r\n\r\n'),bytes,Buffer.from('\r\n--'+b+'--\r\n')]);
+ return hrDriveJson_('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name',{
+   method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'multipart/related; boundary='+b},body},'HR_DRIVE_CREATE');
+}
+async function hrDriveFind_(token,name){
+ const q="name = '"+name.replace(/'/g,"\\'")+"' and '"+hrOrderFolderId_.replace(/'/g,'')+"' in parents and trashed = false";
+ const res=await hrDriveJson_('https://www.googleapis.com/drive/v3/files?'+new URLSearchParams({q,fields:'files(id,name,mimeType)',pageSize:'100'}),{headers:{Authorization:'Bearer '+token}},'HR_DRIVE_LIST');
+ return (res.files||[]).find(x=>x.name===name&&x.mimeType==='application/pdf')?.id||null;
+}
+async function hrDriveCreatePdf_(trip,number,date){
+ if(!hrOrderFolderId_||!process.env.GOOGLE_CLIENT_ID||!process.env.GOOGLE_REFRESH_TOKEN||!process.env.GOOGLE_CLIENT_SECRET)throw new Error('HR_GOOGLE_DRIVE_ENV_MISSING');
+ const token=await kedoDriveGoogleToken_(); // общий OAuth-токен Google, НЕ подключение к Dudocs
+ const filename='Приказ_'+String(trip.id)+'_'+number.replace(/[^a-zA-Zа-яА-Я0-9_-]/gu,'_')+'.pdf';
+ let id=await hrDriveFind_(token,filename);
+ if(!id){
+   const doc=await hrDriveMultipart_(token,'hr_temp_'+trip.id+'.html','text/html',hrOrderHtml_(trip,number,date),'application/vnd.google-apps.document');
+   try {
+     const result=await fetch('https://www.googleapis.com/drive/v3/files/'+encodeURIComponent(doc.id)+'/export?mimeType=application%2Fpdf',{
+       headers:{Authorization:'Bearer '+token},redirect:'error',signal:AbortSignal.timeout(60000)});
+     if(!result.ok)throw new Error('HR_DRIVE_EXPORT_HTTP_'+result.status);
+     const pdf=Buffer.from(await result.arrayBuffer());
+     if(pdf.length>12*1024*1024||pdf.subarray(0,5).toString()!=='%PDF-')throw new Error('HR_INVALID_PDF');
+     const uploaded=await hrDriveMultipart_(token,filename,'application/pdf',pdf,'application/pdf',hrOrderFolderId_);
+     id=uploaded.id;
+   }finally{await fetch('https://www.googleapis.com/drive/v3/files/'+encodeURIComponent(doc.id),{method:'DELETE',headers:{Authorization:'Bearer '+token}}).catch(()=>{});}
+ }
+ return 'https://drive.google.com/file/d/'+encodeURIComponent(id)+'/view';
+}
+async function hrLocalFinanceInit_(){
+ await pool.query(`ALTER TABLE hr.trip_requests ADD COLUMN IF NOT EXISTS order_number text`);
+ await pool.query(`ALTER TABLE hr.trip_requests ADD COLUMN IF NOT EXISTS order_date date`);
+ await pool.query(`ALTER TABLE hr.trip_requests ADD COLUMN IF NOT EXISTS order_pdf_url text`);
+ await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS hr_trip_order_number_uniq ON hr.trip_requests(order_number) WHERE order_number IS NOT NULL`);
+ await pool.query(`CREATE TABLE IF NOT EXISTS hr.local_trip_finance_links (
+   trip_id bigint PRIMARY KEY REFERENCES hr.trip_requests(id),id_ft text UNIQUE NOT NULL,
+   zvk_row_id bigint UNIQUE NOT NULL,registry_id bigint,amount numeric(18,2) NOT NULL,
+   created_at timestamptz NOT NULL DEFAULT now())`);
+ await pool.query(`CREATE TABLE IF NOT EXISTS hr.local_trip_shortfall_notices (
+   trip_id bigint PRIMARY KEY REFERENCES hr.trip_requests(id),
+   required numeric(18,2) NOT NULL,available numeric(18,2) NOT NULL,
+   sent_at timestamptz,attempts integer NOT NULL DEFAULT 0,last_error text)`);
+ console.log('[HR FIN] Local trip tables ready');
+}
+async function hrLocalRegistry_(c,row,source,entity){
+ const head=await c.query(`INSERT INTO public.request_head
+   (created_by,total_amount,items_count,approve_ermek_status,approve_ermek_name,approve_ermek_time,workflow_stage,agree_status)
+   VALUES('h_r',$1,1,'Согласовано','Внутреннее подтверждение',now(),'Оплата Арай','Согласовано') RETURNING id`,[row.amount]);
+ const rid=head.rows[0].id;
+ await c.query(`INSERT INTO public.request_items(request_id,zvk_row_id,id_ft,id_zvk,object,contractor,pay_purpose,dds_article,
+   contract_no,invoice_no,invoice_date,invoice_pdf,src_d,src_o,money_type,to_pay)
+   SELECT $1,$2,f.id_ft,$3,f."object",f.contractor,f.pay_purpose,f.dds_article,f.contract_no,
+   f.invoice_no,f.invoice_date,f.invoice_pdf,$4,$5,'Тек',$6 FROM public.ft f WHERE f.id_ft=$7`,
+   [rid,row.zvk_row_id,row.id_zvk,entity,source,row.amount,row.id_ft]);
+ const registry=await c.query(`INSERT INTO public.registry_head(created_by,workflow_stage,agree_status,archive_flag,total_amount,items_count)
+   VALUES('h_r','Оплата Арай','Согласовано','Нет',$1,1) RETURNING id`,[row.amount]);
+ await c.query(`INSERT INTO public.registry_items(registry_id,zvk_row_id,id_ft,id_zvk,object,contractor,pay_purpose,dds_article,
+   contract_no,invoice_no,invoice_date,invoice_pdf,src_d,src_o,to_pay)
+   SELECT $1,$2,f.id_ft,$3,f."object",f.contractor,f.pay_purpose,f.dds_article,f.contract_no,
+   f.invoice_no,f.invoice_date,f.invoice_pdf,$4,$5,$6 FROM public.ft f WHERE f.id_ft=$7`,
+   [registry.rows[0].id,row.zvk_row_id,row.id_zvk,entity,source,row.amount,row.id_ft]);
+ await markRowsAsRegistryCreated(c,[row.zvk_row_id]);
+ return registry.rows[0].id;
+}
+async function hrLocalFund_(c,row,legal){
+ // All callers hold the same transaction lock, including new HR confirmations.
+ // Separate queues by legal entity: unrelated pools do not block each other.
+ const first=await c.query(`SELECT l.trip_id FROM hr.local_trip_finance_links l
+   JOIN hr.trip_requests r ON r.id=l.trip_id WHERE l.registry_id IS NULL
+   AND lower(btrim(r.legal_entity))=lower(btrim($1))
+   ORDER BY CASE WHEN l.id_ft ~ '^FT[0-9]+$' THEN substring(l.id_ft from 3)::numeric END NULLS LAST,
+     l.created_at,l.trip_id LIMIT 1`,[legal]);
+ if(String(first.rows[0]?.trip_id)!==String(row.trip_id))return null;
+ const funds=await c.query(`SELECT p.id,p.source_name,
+  p.amount-COALESCE((SELECT SUM(a.amount) FROM public.zvk_funding_pool_allocations a WHERE a.funding_pool_id=p.id),0) AS free
+  FROM public.draft_funding_pool p WHERE p.is_active=true AND p.parent_pool_id IS NOT NULL
+  AND lower(btrim(p.legal_entity))=lower(btrim($1)) AND lower(btrim(p.object_name))=lower('Командировка')
+  AND lower(btrim(p.money_type))=lower('Тек') AND nullif(btrim(p.source_name),'') IS NOT NULL
+  ORDER BY free DESC,p.id FOR UPDATE OF p`,[legal]);
+ const chosen=funds.rows.find(x=>Number(x.free)>=Number(row.amount));
+ if(!chosen){
+  const available=Math.max(0,...funds.rows.map(x=>Number(x.free)||0));
+  await c.query(`INSERT INTO hr.local_trip_shortfall_notices(trip_id,required,available)
+    VALUES($1,$2,$3) ON CONFLICT(trip_id) DO UPDATE
+    SET required=EXCLUDED.required,available=EXCLUDED.available`,[row.trip_id,row.amount,available]);
+  return null;
+ }
+ await c.query(`INSERT INTO public.zvk_funding_pool_allocations(zvk_row_id,funding_pool_id,amount,created_by)
+ VALUES($1,$2,$3,'HR') ON CONFLICT(zvk_row_id,funding_pool_id) DO NOTHING`,[row.zvk_row_id,chosen.id,row.amount]);
+ await c.query(`UPDATE public.zvk_status SET src_o=$2,src_d=$3 WHERE zvk_row_id=$1`,[row.zvk_row_id,chosen.source_name,legal]);
+ const registryId=await hrLocalRegistry_(c,row,chosen.source_name,legal);
+ await c.query(`UPDATE hr.local_trip_finance_links SET registry_id=$2 WHERE trip_id=$1`,[row.trip_id,registryId]);
+ return registryId;
+}
+let hrLocalShortfallBusy_=false;
+async function hrLocalShortfallDispatch_(){
+ if(hrLocalShortfallBusy_||!TELEGRAM_TOKEN_NS_)return;
+ hrLocalShortfallBusy_=true;
+ try{
+  const pending=await pool.query(`SELECT n.trip_id FROM hr.local_trip_shortfall_notices n
+    JOIN hr.local_trip_finance_links l USING(trip_id)
+    WHERE n.sent_at IS NULL AND l.registry_id IS NULL ORDER BY n.trip_id LIMIT 30`);
+  for(const item of pending.rows){
+   const c=await pool.connect();
+   try{
+    await c.query('BEGIN');
+    const q=await c.query(`SELECT n.*,l.id_ft,r.employee_name,r.legal_entity
+      FROM hr.local_trip_shortfall_notices n
+      JOIN hr.local_trip_finance_links l USING(trip_id)
+      JOIN hr.trip_requests r ON r.id=n.trip_id
+      WHERE n.trip_id=$1 AND n.sent_at IS NULL AND l.registry_id IS NULL
+      FOR UPDATE OF n SKIP LOCKED`,[item.trip_id]);
+    if(q.rows.length){
+     const n=q.rows[0];
+     const msg='Недостаточно денег в пуле командировок\nФТ: '+n.id_ft+
+       '\nОрганизация: '+n.legal_entity+'\nСотрудник: '+n.employee_name+
+       '\nТребуется: '+n.required+' ₸\nДоступно в одном подходящем пуле: '+n.available+
+       ' ₸\nФТ ожидает финансирования в очереди.';
+     const result=await telegramNsSendToLogin_('h_r',msg);
+     await c.query(`UPDATE hr.local_trip_shortfall_notices SET attempts=attempts+1,
+       sent_at=CASE WHEN $2 THEN now() ELSE sent_at END,last_error=$3 WHERE trip_id=$1`,
+       [n.trip_id,!!result?.sent,result?.sent?null:(result?.reason||'NOT_SENT')]);
+    }
+    await c.query('COMMIT');
+   }catch(e){await c.query('ROLLBACK').catch(()=>{});console.error('[HR FIN] Telegram shortage',item.trip_id,e.message)}
+   finally{c.release()}
+  }
+ }finally{hrLocalShortfallBusy_=false}
+}
+let hrLocalReconBusy_=false;
+async function hrLocalFinanceReconcile_(){
+ if(hrLocalReconBusy_)return;hrLocalReconBusy_=true;
+ try{
+  const pending=await pool.query(`SELECT l.trip_id,l.id_ft,l.zvk_row_id,l.amount,z.id_zvk,r.legal_entity
+   FROM hr.local_trip_finance_links l JOIN hr.trip_requests r ON r.id=l.trip_id
+   JOIN public.zvk z ON z.id=l.zvk_row_id WHERE l.registry_id IS NULL
+   ORDER BY CASE WHEN l.id_ft ~ '^FT[0-9]+$' THEN substring(l.id_ft from 3)::numeric END NULLS LAST,
+     l.created_at,l.trip_id`);
+  for(const row of pending.rows){const c=await pool.connect();try{
+    await c.query('BEGIN');await c.query("SELECT pg_advisory_xact_lock(hashtext('HR_LOCAL_FINANCE_FIFO'))");await c.query('SELECT pg_advisory_xact_lock($1::bigint)',[row.trip_id]);
+    const fresh=await c.query('SELECT registry_id FROM hr.local_trip_finance_links WHERE trip_id=$1 FOR UPDATE',[row.trip_id]);
+    if(fresh.rows[0]?.registry_id){await c.query('ROLLBACK');continue;}
+    const registry=await hrLocalFund_(c,row,row.legal_entity);
+    await c.query('COMMIT'); // Also persist a pending shortage notice; no funds are deducted on failure.
+  }catch(e){await c.query('ROLLBACK').catch(()=>{});console.error('[HR FIN] Reconcile',row.trip_id,e.message)}finally{c.release()}}
+ }finally{hrLocalReconBusy_=false;void hrLocalShortfallDispatch_().catch(e=>console.error('[HR FIN] Notice',e.message));}
+}
+app.post('/hr/trips/hr-confirm',hrApiGuard_,async(req,res)=>{
+ const c=await pool.connect();
+ try{
+  await hrLocalEnsureReady_();
+  const user=await getAuthenticatedFtUser(req,c);
+  if(!user||hrLogin_(user.login)!=='h_r')throw Object.assign(new Error('Доступ только кадровику h_r'),{status:403});
+  const id=Number(req.body?.id);
+  const number=String(req.body?.order_number??'').trim();
+  const date=String(req.body?.order_date??'').trim();
+  if(!Number.isSafeInteger(id)||id<1)
+    throw Object.assign(new Error('Некорректный номер заявки'),{status:400});
+  if(!number||number.length>60||/[\u0000-\u001f\u007f]/.test(number))
+    throw Object.assign(new Error('Укажите номер приказа: от 1 до 60 символов, без переноса строки'),{status:400});
+  if(!hrOrderDateValid_(date))
+    throw Object.assign(new Error('Укажите корректную дату приказа'),{status:400});
+  await c.query('BEGIN');await c.query("SELECT pg_advisory_xact_lock(hashtext('HR_LOCAL_FINANCE_FIFO'))");await c.query('SELECT pg_advisory_xact_lock($1::bigint)',[id]);
+  const q=await c.query(`SELECT * FROM hr.trip_requests WHERE request_no=$1 FOR UPDATE`,[id]);
+  if(!q.rowCount)throw Object.assign(new Error('Заявка не найдена'),{status:404});
+  const trip=q.rows[0];
+  if(trip.status==='hr_confirmed'){
+    const existing=await c.query('SELECT id_ft FROM hr.local_trip_finance_links WHERE trip_id=$1',[trip.id]);
+    await c.query('COMMIT');return res.json({success:true,already:true,id_ft:existing.rows[0]?.id_ft,pdf_url:trip.order_pdf_url});
+  }
+  if(trip.status!=='signed'||hrLogin_(trip.director_login)!=='k_ermek')throw Object.assign(new Error('Сначала требуется внутреннее подтверждение директора'),{status:409});
+  const unique=await c.query('SELECT id FROM hr.trip_requests WHERE order_number=$1 AND id<>$2',[number,trip.id]);
+  if(unique.rowCount)throw Object.assign(new Error('Этот номер приказа уже используется'),{status:409});
+  const pdfUrl=await hrDriveCreatePdf_(trip,number,date); // сначала PDF на Google Drive
+  const ft=await c.query(`INSERT INTO public.ft
+   (id_ft,input_date,input_name,legal_entity,"object",contractor,pay_purpose,dds_article,contract_no,invoice_no,invoice_date,invoice_pdf,sum_ft,source_type)
+   VALUES('FT'||nextval('public.ft_id_seq'),now(),'e_gulsara',$1,'Командировка',$2,$3,'103. Командировочные','Без договора',$4,$5::date,$6,$7,'HR_TRIP') RETURNING id_ft`,
+   [trip.legal_entity,trip.employee_name,'Служебная командировка: '+String(trip.travel_route||trip.destination_city||'').trim()+' с '+hrOrderDate_(trip.date_from)+' по '+hrOrderDate_(trip.date_to),number,date,pdfUrl,trip.total_amount]);
+  const idFt=ft.rows[0].id_ft;
+  const z=await c.query(`INSERT INTO public.zvk(id_ft,id_zvk,zvk_date,zvk_name,to_pay,request_flag)
+   VALUES($1,'ZFT'||nextval('public.zvk_id_seq'),now(),'h_r',$2,'Да') RETURNING id,id_zvk`,[idFt,trip.total_amount]);
+  await c.query(`INSERT INTO public.zvk_status(zvk_row_id,status_time,src_d,money_type)
+   VALUES($1,now(),$2,'Тек')`,[z.rows[0].id,trip.legal_entity]);
+  await c.query(`INSERT INTO hr.local_trip_finance_links(trip_id,id_ft,zvk_row_id,amount)
+   VALUES($1,$2,$3,$4)`,[trip.id,idFt,z.rows[0].id,trip.total_amount]);
+  const registry=await hrLocalFund_(c,{trip_id:trip.id,id_ft:idFt,zvk_row_id:z.rows[0].id,id_zvk:z.rows[0].id_zvk,amount:trip.total_amount},trip.legal_entity);
+  await c.query(`UPDATE hr.trip_requests SET status='hr_confirmed',order_number=$2,order_date=$3::date,
+    order_pdf_url=$4,updated_at=now() WHERE id=$1`,[trip.id,number,date,pdfUrl]);
+  await c.query(`INSERT INTO hr.trip_approval_log(trip_id,actor_login,action,previous_status,new_status,comment_text)
+    VALUES($1,'h_r','hr_confirm','signed','hr_confirmed',$2)`,[trip.id,'Приказ '+number]);
+  await c.query('COMMIT');
+  setImmediate(()=>void hrLocalFinanceReconcile_().catch(e=>console.error('[HR FIN] Confirm retry',e.message)));
+  console.log('[HR FIN] Confirmed',trip.id,idFt,'registry',registry||'awaiting funds');
+  res.json({success:true,id_ft:idFt,registry_id:registry,pdf_url:pdfUrl,pending_funds:!registry});
+ }catch(e){await c.query('ROLLBACK').catch(()=>{});hrError_(res,e)}finally{c.release()}
+});
+let hrLocalFinReady_=false;
+async function hrLocalEnsureReady_(){if(hrLocalFinReady_)return;await hrLocalFinanceInit_();hrLocalFinReady_=true;}
+setTimeout(()=>void hrLocalEnsureReady_().then(()=>hrLocalFinanceReconcile_()).catch(e=>console.error('[HR FIN] Init',e.message)),6500);
+setInterval(()=>void hrLocalEnsureReady_().then(()=>hrLocalFinanceReconcile_()).catch(e=>console.error('[HR FIN] Retry',e.message)),60000).unref?.();
+
+
+// KEDO ORDERS SOURCE — 2026-10-28. Read-only, no finance writes.
+// This route family is separate from the disabled legacy applications API.
+let hrKedoOrdersCache_ = null;
+let hrKedoOrdersLoading_ = null;
+const hrKedoOrderAllReaders_ = new Set(['b_erkin','s_zhasulan','k_ermek','h_r','a_symbat']);
+async function hrKedoOrdersAccess_(req,res,next){
   try {
     const user=await getAuthenticatedFtUser(req);
-    if(!user) return res.status(401).json({success:false,error:'HR_SIGN_SESSION_REQUIRED'});
-    const login=hrLogin_(user.login);
-    if(login!=='k_ermek') return res.status(403).json({success:false,error:'HR_SIGN_DIRECTOR_ONLY'});
-    req.hrSignerLogin=login;
-    req.hrSignerRoleHr=user.role_hr;
+    if(!user)return res.status(401).json({success:false,error:'HR_SESSION_REQUIRED'});
+    req.hrKedoLogin=String(user.login||'').trim().toLowerCase();
+    req.hrKedoViewAll=hrKedoOrderAllReaders_.has(req.hrKedoLogin);
     next();
-  } catch(e) {
-    console.error('HR sign authorization:',e);
-    return res.status(503).json({success:false,error:'HR_SIGN_AUTH_UNAVAILABLE'});
+  } catch(e){res.status(500).json({success:false,error:'HR_AUTH_FAILED'});}
+}
+// Configure only after identifying the actual initiator LOGIN field in KEDO.
+// Example path syntax: document_values.<confirmed_field_name>.
+// Never infer ownership from the travelling employee's name or client login.
+function hrKedoOrderInitiator_(doc){
+  const path=String(process.env.KEDO_ORDER_INITIATOR_PATH||'').trim();
+  if(!path)return '';
+  let value=doc;
+  for(const key of path.split('.')){
+    if(!key || ['__proto__','prototype','constructor'].includes(key) ||
+       !value || typeof value!=='object' || !Object.prototype.hasOwnProperty.call(value,key))return '';
+    value=value[key];
+  }
+  return typeof value==='string'?value.trim().toLowerCase():'';
+}
+function hrKedoOrderVisible_(row,req){
+  return req.hrKedoViewAll===true || Boolean(req.hrKedoLogin && row._initiator_login && row._initiator_login===req.hrKedoLogin);
+}
+function hrKedoOrderPublic_(row){
+  const {_initiator_login,...out}=row;return out;
+}
+async function hrKedoOrderPages_(endpoint){
+  const elements=[];
+  let offset=0;
+  for(let page=0;page<1000;page++){
+    const data=await kedoDriveRequestJson_(endpoint+'&limit=100&offset='+offset);
+    elements.push(...data.elements);offset+=data.elements.length;
+    if(!data.elements.length || (Number.isFinite(Number(data.total)) && offset>=Number(data.total)))return elements;
+  }
+  throw new Error('KEDO_TOO_MANY_PAGES');
+}
+// Adapter for the original trip UI and its unchanged 2026 calculation rates.
+function hrKedoOrderRow_(doc){
+  const v=doc.document_values && typeof doc.document_values==='object'?doc.document_values:{};
+  const pick=(...keys)=>{for(const key of keys){if(v[key]!==null && v[key]!==undefined && v[key]!=='')return v[key];}return null;};
+  const text=x=>typeof x==='string'||typeof x==='number'?String(x):'';
+  const number=x=>{if(x===null||x===undefined||String(x).trim()==='')return null;const n=Number(String(x).replace(/\s/g,'').replace(',','.'));return Number.isFinite(n)?n:null;};
+  const date=x=>{const raw=text(x).trim();const match=/^(\d{2})\.(\d{2})\.(\d{4})$/.exec(raw);const iso=match?match[3]+'-'+match[2]+'-'+match[1]:raw.slice(0,10);if(!/^\d{4}-\d{2}-\d{2}$/.test(iso))return '';const d=new Date(iso+'T00:00:00Z');return Number.isFinite(d.getTime())&&d.toISOString().slice(0,10)===iso?iso:'';};
+  const employee=text(v.employee_full_name_nominative||doc.employee_full_name);
+  const directory=hrEmployeeDirectory_.filter(r=>hrEmployeeName_(r[0])===hrEmployeeName_(employee));
+  const entry=directory.length===1?directory[0]:null;
+  const category=text(pick('position_type','position_category','employee_category','category','job_type')||entry?.[2]);
+  const position=text(pick('position','job_title','employee_position')||entry?.[1]);
+  const from=date(pick('mission_start_date','trip_start_date')),to=date(pick('mission_end_date','trip_end_date'));
+  const days=from&&to?Math.round((Date.parse(to)-Date.parse(from))/86400000)+1:null;
+  const issues=[];
+  const stated=number(pick('mission_days_count','trip_days_count','days_count'));
+  const validDays=Number.isInteger(days)&&days>0&&days<=366;
+  if(!validDays)issues.push('Не указан корректный период командировки');
+  if(validDays&&stated!==null&&stated!==days)issues.push('Количество суток в API отличается от периода; расчёт выполнен по датам');
+  const categoryKey=/^(оператор|тралист)$/i.test(category)?'specialist':/руковод/i.test(category)?'leader':/началь/i.test(category)?'head':/специал/i.test(category)?'specialist':null;
+  if(!categoryKey)issues.push('Не определена категория сотрудника');
+  const types={major:'major',regional:'regional',district:'district',rural:'rural','1':'major','2':'regional','3':'district','4':'rural'};
+  const stayType=x=>types[text(x).trim().toLowerCase().replace(/^тип\s*/, '')]||'';
+  const stays=[];let invalidStay=false,invalidNights=false;
+  const addStay=(city,type,nights)=>{
+    const row={city:text(city).trim(),type:stayType(type),nights:number(nights)};
+    const validNights=Number.isInteger(row.nights)&&row.nights>=0&&row.nights<=366;
+    if(!validNights)invalidNights=true;
+    if(!row.city||!row.type||!validNights)invalidStay=true;
+    stays.push(row);
+  };
+  // KEDO trip_locations: every element is one city; days is its night count.
+  const hasTripLocations=v.trip_locations!==undefined && v.trip_locations!==null;
+  let structured=hasTripLocations?v.trip_locations:pick('stays','lodging_stays');
+  if(typeof structured==='string'){
+    try{structured=JSON.parse(structured);}catch(_){structured=undefined;invalidStay=true;invalidNights=true;}
+  }
+  if(hasTripLocations || structured!==null){
+    if(Array.isArray(structured)){
+      for(const row of structured){
+        if(!row||typeof row!=='object'||Array.isArray(row)){invalidStay=true;invalidNights=true;continue;}
+        addStay(row.city,row.type,hasTripLocations?row.days:row.nights);
+      }
+    }else {invalidStay=true;invalidNights=true;}
+  }else {
+    const ordinal=['first','second','third','fourth','fifth'];
+    for(let i=1;i<=5;i++){
+      const city=pick('type'+i,'city'+i,'city_'+i),type=pick('living_'+i,'living'+i,'city_type'+i),nights=pick(ordinal[i-1],i===4?'forth':'__unused__','days'+i,'nights'+i);
+      if(city!==null||type!==null||nights!==null)addStay(city,type,nights);
+    }
+  }
+  const nights=stays.reduce((sum,x)=>sum+(x.nights??0),0);
+  const staysComplete=stays.length>0&&!invalidStay&&validDays&&nights<=days;
+  if(!staysComplete)issues.push('Для расчёта проживания нужны города, типы городов и количество ночей');
+  const baseRate=4325;
+  const dailyCoefficients={leader:4,head:3,specialist:2};
+  const hotelCoefficients={leader:{major:10,regional:7,district:5,rural:3},head:{major:7,regional:4,district:4,rural:3},specialist:{major:4,regional:3,district:3,rural:3}};
+  const dailyRate=categoryKey?baseRate*(/^(оператор|тралист)$/i.test(category)?4:dailyCoefficients[categoryKey]):null;
+  const perDiem=validDays&&dailyRate!==null?days*dailyRate:null;
+  const lodgingByRate=new Map();
+  if(categoryKey && staysComplete){
+    for(const stay of stays){
+      const rate=baseRate*hotelCoefficients[categoryKey][stay.type];
+      if(stay.nights) lodgingByRate.set(rate,(lodgingByRate.get(rate)||0)+stay.nights);
+    }
+  }
+  const lodging=categoryKey && staysComplete
+    ? Array.from(lodgingByRate).reduce((sum,[rate,count])=>sum+rate*count,0)
+    : null;
+  const owner=hrKedoOrderInitiator_(doc);
+  const destination=text(pick('mission_destination'))||stays.map(x=>x.city).join(' – ');
+  return {id:String(doc.id),status:'Подписан в КЭДО',raw_status:'COMPLETED',kedo_source:true,
+    _initiator_login:owner,created_by_login:owner,
+    order_number:v.order_number??doc.document_number??'',order_date:v.order_date??doc.document_date??'',
+    employee,author:text(pick('employee')),mission_person:text(pick('mission_person')),position,category,legal_entity:doc.organization_title||'',organization:doc.organization_title||'',
+    destination,travel_route:text(pick('misstion_route','travel_route','route'))||destination,purpose:text(pick('mission_purpose','trip_purpose','purpose')),
+    date_from:from,date_to:to,days_count:validDays?days:null,stays,lodging_days:stays.length>0&&!invalidNights?nights:null,
+    lodging_by_rate:Array.from(lodgingByRate),
+    daily_rate:dailyRate,per_diem_amount:perDiem,lodging_amount:lodging,
+    // 'Суммы' is the amount provided by KEDO; do not overwrite it with a partial estimate.
+    total_amount:number(pick('Суммы','суммы','sum_amount','total_amount')) ?? (perDiem!==null&&lodging!==null?perDiem+lodging:null),
+    calculation_message:issues.join('. '),values:v};
+}
+function kedoOrderPaymentPurpose_(order){
+  const format=value=>Number(value).toLocaleString('ru-RU',{maximumFractionDigits:2}).replace(/[\u00a0\u202f]/g,' ');
+  const route=String(order.travel_route||'').trim().replace(/\.+$/,'');
+  const parts=[route?'Служебная командировка: '+route:'Служебная командировка'];
+  if(order.per_diem_amount!=null){
+    parts.push('Суточные: '+order.days_count+' дн. × '+format(order.daily_rate)+' = '+format(order.per_diem_amount)+' тг');
+  }
+  if(order.lodging_amount!=null){
+    const terms=order.lodging_by_rate.map(([rate,nights])=>nights+' ноч. × '+format(rate));
+    parts.push('Проживание: '+(terms.length?terms.join(' + ')+' = ':'0 ноч. = ')+format(order.lodging_amount)+' тг');
+  }
+  if(order.per_diem_amount!=null && order.lodging_amount!=null){
+    const calculated=order.per_diem_amount+order.lodging_amount;
+    if(order.total_amount!==calculated) parts.push('Итого по расчёту: '+format(calculated)+' тг');
+  }
+  if(order.total_amount!=null){
+    const matches=order.per_diem_amount!=null && order.lodging_amount!=null &&
+      order.total_amount===order.per_diem_amount+order.lodging_amount;
+    parts.push((matches?'Итого: ':'Сумма по приказу: ')+format(order.total_amount)+' тг');
+  }
+  return parts.join('. ')+'.';
+}
+async function hrKedoOrderRows_(){
+  if(!KEDO_ROOT_||!KEDO_TOKEN_)throw new Error('KEDO_NOT_CONFIGURED');
+  if(!/^https:\/\//i.test(KEDO_ROOT_))throw new Error('KEDO_HTTPS_REQUIRED');
+  if(hrKedoOrdersCache_ && Date.now()-hrKedoOrdersCache_.at<60000)return hrKedoOrdersCache_.rows;
+  if(hrKedoOrdersLoading_)return hrKedoOrdersLoading_;
+  hrKedoOrdersLoading_=(async()=>{
+    const from=String(process.env.KEDO_SYNC_FROM||'').trim();
+    if(from && !/^\d{4}-\d{2}-\d{2}$/.test(from))throw new Error('INVALID_KEDO_SYNC_FROM');
+    // Actual type confirmed in the user's KEDO catalog (2 completed documents).
+    const types=await hrKedoOrderPages_('/ext/document-types?title='+encodeURIComponent('Командировка'));
+    const typeIds=new Set(['31453663-dfb7-4450-b613-dc4c5e8e5c7e']);
+    for(const type of types){
+      const title=String(type.title||'').normalize('NFC').trim().toLowerCase();
+      if(type.id && title==='командировка')typeIds.add(String(type.id));
+    }
+    const docs=await hrKedoOrderPages_('/ext/documents?status=COMPLETED'+(from?'&created_at_start='+encodeURIComponent(from):''));
+    const unique=new Map();
+    for(const doc of docs){
+      if(!doc || !KEDO_DRIVE_UUID_RE_.test(String(doc.id||'')) || doc.status!=='COMPLETED' || !typeIds.has(String(doc.document_type_id)))continue;
+      unique.set(String(doc.id),hrKedoOrderRow_(doc));
+    }
+    const rows=[...unique.values()];
+    const counts=new Map();
+    for(const doc of docs){const id=String(doc.document_type_id||'');counts.set(id,(counts.get(id)||0)+1);}
+    const diagnostics={from:from||null,received:docs.length,matched:rows.length,
+      selected_type_ids:[...typeIds],
+      document_types:types.map(t=>({id:String(t.id||''),title:String(t.title||''),received:counts.get(String(t.id))||0})),
+      received_type_counts:[...counts].map(([id,count])=>({id,count}))};
+    console.log('[KEDO ORDER TYPES]',JSON.stringify(diagnostics));
+    hrKedoOrdersCache_={at:Date.now(),rows,diagnostics};return rows;
+  })();
+  try{return await hrKedoOrdersLoading_;}finally{hrKedoOrdersLoading_=null;}
+}
+app.get('/hr/kedo-document-orders/summary',hrApiGuard_,hrKedoOrdersAccess_,async(req,res)=>{
+  try{
+    const rows=await hrKedoOrderRows_();
+    const visible=rows.filter(r=>hrKedoOrderVisible_(r,req)).map(hrKedoOrderPublic_);
+    const d=hrKedoOrdersCache_?.diagnostics;
+    let message='';
+    if(!req.hrKedoViewAll){
+      if(!String(process.env.KEDO_ORDER_INITIATOR_PATH||'').trim() || rows.some(r=>!r._initiator_login))
+        message='Не все приказы доступны: не определён логин инициатора в КЭДО.';
+      else if(!visible.length)message='Приказы, привязанные к вашему логину, не найдены.';
+    }else if(!visible.length){
+      if(!d?.selected_type_ids?.length)message='В КЭДО не найден тип «Командировка».';
+      else if(!d.received)message='КЭДО вернул 0 документов со статусом COMPLETED'+(d.from?' с '+d.from:' без ограничения даты')+'. Проверьте статус приказов и доступ пользователя токена к организации.';
+      else message='В КЭДО не найдены завершённые документы типа «Командировка» за выбранный период.';
+    }
+    res.set('Cache-Control','no-store');
+    res.json({success:true,view_all:req.hrKedoViewAll,message,rows:visible});
+  }
+  catch(e){console.error('[KEDO ORDERS]',e.message);res.status(502).json({success:false,error:e.message});}
+});
+app.get('/ft/kedo-order-pdf', async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
+  try {
+    const user = await getAuthenticatedFtUser(req);
+    if (!user) return res.status(401).json({error: 'Войдите в систему повторно'});
+    const idFt = String(req.query.id_ft || '').trim().toUpperCase();
+    if (!/^FT[0-9]{1,12}$/.test(idFt)) {
+      return res.status(400).json({error: 'Некорректный номер ФТ'});
+    }
+
+    const result = await pool.query(`
+      SELECT l.document_id, f.input_name, f."object" AS object_name
+      FROM public.ft f
+      JOIN hr.kedo_order_finance_links l ON l.id_ft = f.id_ft
+      WHERE f.id_ft = $1 AND f.source_type = 'KEDO_ORDER'
+    `, [idFt]);
+    const row = result.rows[0];
+    if (!row) return res.status(404).json({error: 'Приказ не найден'});
+
+    const login = String(user.login).trim().toLowerCase();
+    const role = String(user.role_ft || '').trim().toLowerCase();
+    const own = String(row.input_name || '').trim().toLowerCase() === login;
+    const objectName = String(row.object_name || '').trim().toLowerCase();
+    const mayReadOthers = login === 'zh_elnur'
+      ? ['67-м-акт. жем', '33-д-пвл. ленинский'].includes(objectName)
+      : ['admin', 'operator', 'supervisor'].includes(role)
+        || ['a_zaitova', 't_serik'].includes(login);
+    if (!own && !mayReadOthers) return res.status(404).json({error: 'Приказ не найден'});
+
+    const pdf = await kedoDriveGetPdf_(row.document_id);
+    res.set('Content-Disposition', 'attachment; filename="' + idFt + '_KEDO.pdf"');
+    res.type('application/pdf').send(pdf);
+  } catch (error) {
+    console.error('[FT KEDO PDF]', error.message);
+    res.status(502).json({error: 'Не удалось получить приказ. Повторите позже.'});
+  }
+});
+
+app.get('/hr/kedo-document-orders/pdf',hrApiGuard_,hrKedoOrdersAccess_,async(req,res)=>{
+  try{
+    const id=String(req.query.id||'');
+    if(!KEDO_DRIVE_UUID_RE_.test(id))return res.status(400).json({success:false,error:'INVALID_DOCUMENT_ID'});
+    const rows=await hrKedoOrderRows_();
+    if(!rows.some(r=>r.id===id && hrKedoOrderVisible_(r,req)))return res.status(404).json({success:false,error:'COMPLETED_ORDER_NOT_FOUND'});
+    const bytes=await kedoDriveGetPdf_(id);
+    res.set('Cache-Control','no-store');
+    res.json({success:true,filename:'KEDO_order_'+id+'.pdf',base64:bytes.toString('base64')});
+  }catch(e){console.error('[KEDO ORDERS PDF]',e.message);res.status(502).json({success:false,error:e.message});}
+});
+
+
+// KEDO DOCUMENT ORDERS -> FT: separate from legacy KEDO applications.
+// Explicitly opt in on Render after reviewing existing documents and funding pools.
+const KEDO_ORDER_FINANCE_ENABLED_ = process.env.KEDO_ORDER_FINANCE_ENABLED === 'true';
+let kedoOrderFinanceBusy_ = false;
+async function kedoOrderFinanceInit_(){
+  await pool.query(`CREATE SCHEMA IF NOT EXISTS hr`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS hr.kedo_order_finance_links (
+    document_id uuid PRIMARY KEY, id_ft text UNIQUE, zvk_row_id bigint UNIQUE,
+    registry_id bigint, amount numeric(18,2) NOT NULL,
+    legal_entity text NOT NULL, employee text NOT NULL,
+    missing_amount numeric(18,2) NOT NULL DEFAULT 0,
+    notice_sent boolean NOT NULL DEFAULT false, created_at timestamptz DEFAULT now())`);
+}
+// Сопоставление юрлица КЭДО с ФАКТИЧЕСКИМИ значениями public.ft.legal_entity.
+// Не используем захардкоженный список: результат совпадает со значениями ФТ.
+function kedoOrderFinanceEntityKey_(value){
+  return String(value||'')
+    .normalize('NFKC').toLowerCase().replace(/ё/g,'е')
+    .replace(/[«»"'`“”„]/g,' ')
+    .replace(/[^\p{L}\p{N}]+/gu,' ')
+    .replace(/^товарищество с ограниченной ответственностью\s+/u,'')
+    .replace(/^тоо\s+/u,'')
+    .replace(/\s+/g,' ').trim();
+}
+async function kedoOrderFinanceLegalEntities_(){
+  const {rows}=await pool.query(`SELECT DISTINCT trim(legal_entity) AS name
+    FROM public.ft WHERE legal_entity IS NOT NULL AND trim(legal_entity)<>''`);
+  const grouped=new Map();
+  for(const row of rows){
+    const name=String(row.name||'').trim();
+    const key=kedoOrderFinanceEntityKey_(name);
+    if(!key)continue;
+    if(!grouped.has(key))grouped.set(key,[]);
+    if(!grouped.get(key).includes(name))grouped.get(key).push(name);
+  }
+  return grouped;
+}
+function kedoOrderFinanceEntity_(name,ftLegalEntities){
+  const key=kedoOrderFinanceEntityKey_(name);
+  const matches=ftLegalEntities.get(key)||[];
+  // Если несколько разных значений ФТ дают один ключ, не выбираем случайное.
+  if(matches.length!==1)return null;
+  return matches[0];
+}
+async function kedoOrderFinanceTryFund_(c,link){
+  const pools=await c.query(`SELECT p.id,p.source_name,p.money_type,
+    p.amount-COALESCE((SELECT SUM(a.amount) FROM public.zvk_funding_pool_allocations a WHERE a.funding_pool_id=p.id),0) AS free
+    FROM public.draft_funding_pool p
+    WHERE p.is_active=true AND p.parent_pool_id IS NOT NULL
+      AND lower(trim(p.legal_entity))=lower(trim($1))
+      AND lower(trim(p.object_name))=lower('Командировка')
+      AND NULLIF(trim(p.source_name),'') IS NOT NULL
+    ORDER BY free DESC,p.id FOR UPDATE OF p`,[link.legal_entity]);
+  const amount=Number(link.amount);
+  const selected=pools.rows.find(x=>Number(x.free)>=amount);
+  if(!selected)return {funded:false,available:Math.max(0,...pools.rows.map(x=>Number(x.free)||0))};
+  await c.query(`INSERT INTO public.zvk_funding_pool_allocations(zvk_row_id,funding_pool_id,amount,created_by)
+    VALUES($1,$2,$3,'KEDO_ORDER') ON CONFLICT DO NOTHING`,[link.zvk_row_id,selected.id,amount]);
+  await c.query(`UPDATE public.zvk_status SET src_d=$2,src_o=$3,money_type=$4 WHERE zvk_row_id=$1`,[link.zvk_row_id,link.legal_entity,selected.source_name,selected.money_type]);
+  const zvk=await c.query('SELECT id_zvk FROM public.zvk WHERE id=$1',[link.zvk_row_id]);
+  if(!zvk.rowCount)throw new Error('KEDO_ORDER_ZVK_MISSING');
+  // Reuse the existing funded-registry routine, now parameterized by legal entity.
+  const registryId=link.registry_id || await kedoCreateFundedRegistry_(c,link.zvk_row_id,link.id_ft,zvk.rows[0].id_zvk,selected.source_name,amount,link.legal_entity,selected.money_type);
+  await c.query(`UPDATE hr.kedo_order_finance_links SET registry_id=$2,missing_amount=0
+    WHERE document_id=$1::uuid`,[link.document_id,registryId]);
+  return {funded:true,registryId};
+}
+// Сверка ранее созданных КЭДО-платежей: тип определяется уже выделенным пулом.
+// Затрагиваются только ZFT, связанные с hr.kedo_order_finance_links.
+// При неоднозначном распределении тип не меняем и пишем предупреждение.
+async function kedoOrderFinanceReconcileMoneyTypes_(){
+  const {rows}=await pool.query(`
+    SELECT l.document_id,l.zvk_row_id,
+           array_agg(DISTINCT p.money_type) FILTER (WHERE nullif(trim(p.money_type),'') IS NOT NULL) AS types
+    FROM hr.kedo_order_finance_links l
+    JOIN public.zvk_funding_pool_allocations a ON a.zvk_row_id=l.zvk_row_id
+    JOIN public.draft_funding_pool p ON p.id=a.funding_pool_id
+    GROUP BY l.document_id,l.zvk_row_id`);
+  for(const row of rows){
+    const types=row.types||[];
+    if(types.length!==1){
+      console.warn('[KEDO ORDER FIN] MONEY_TYPE_AMBIGUOUS',row.document_id,types);
+      continue;
+    }
+    const moneyType=types[0];
+    await pool.query(`UPDATE public.zvk_status
+      SET money_type=$2,status_time=now()
+      WHERE zvk_row_id=$1 AND money_type IS DISTINCT FROM $2`,[row.zvk_row_id,moneyType]);
+    // Для существующих строк реестра обновляем копию денежного типа.
+    await pool.query(`UPDATE public.request_items
+      SET money_type=$2 WHERE zvk_row_id=$1 AND money_type IS DISTINCT FROM $2`,[row.zvk_row_id,moneyType]);
   }
 }
-app.get('/hr/trips/sign-payload',hrApiGuard_,hrSignSessionDirector_,async(req,res)=>{
+async function kedoOrderFinanceRun_(){
+  if(!KEDO_ORDER_FINANCE_ENABLED_ || kedoOrderFinanceBusy_)return;
+  kedoOrderFinanceBusy_=true;
   try{
-    const id=hrClean_(req.query.id,80);
-    if(!id)throw Object.assign(new Error('Нет номера заявки'),{status:400});
-    const found=await pool.query("SELECT * FROM hr.trip_requests WHERE request_no=$1 AND status IN ('submitted','approved')",[id]);
-    if(!found.rowCount)throw Object.assign(new Error('Заявка недоступна для подписания'),{status:409});
-    const row=found.rows[0];
-    let job=await pool.query('SELECT * FROM hr.trip_order_signature_jobs WHERE trip_request_id=$1',[row.id]);
-    if(!job.rowCount || (job.rows[0].sign_status==='prepared' && !job.rows[0].cms_bytes)){
-      // Генерируем окончательный документ. Если уже была создана старая неподписанная
-      // версия «ПРОЕКТ», заменяем ее ровно один раз на финальную.
-      const pdf=await hrBuildOrderPdf_(row,id);
-      job=await pool.query(`INSERT INTO hr.trip_order_signature_jobs(trip_request_id,pdf_bytes,pdf_sha256,sign_status)
-        VALUES($1,$2,$3,'frozen_pending_signature')
-        ON CONFLICT(trip_request_id) DO UPDATE SET
-          pdf_bytes=EXCLUDED.pdf_bytes,pdf_sha256=EXCLUDED.pdf_sha256,
-          sign_status='frozen_pending_signature',updated_at=now()
-        WHERE hr.trip_order_signature_jobs.cms_bytes IS NULL
-          AND hr.trip_order_signature_jobs.sign_status='prepared'
-        RETURNING *`,
-        [row.id,pdf,hrSigCrypto_.createHash('sha256').update(pdf).digest('hex')]);
-      if(!job.rowCount)job=await pool.query('SELECT * FROM hr.trip_order_signature_jobs WHERE trip_request_id=$1',[row.id]);
+    await kedoOrderFinanceInit_();
+    await kedoOrderFinanceReconcileMoneyTypes_();
+    // Recover orders already inserted but waiting for the pool.
+    const pending=await pool.query(`SELECT * FROM hr.kedo_order_finance_links
+      WHERE registry_id IS NULL ORDER BY created_at LIMIT 100`);
+    for(const row of pending.rows){
+      const c=await pool.connect();let notice=null;
+      try{
+        await c.query('BEGIN');
+        const locked=await c.query(`SELECT * FROM hr.kedo_order_finance_links WHERE document_id=$1 FOR UPDATE`,[row.document_id]);
+        const link=locked.rows[0];if(!link||link.registry_id){await c.query('ROLLBACK');continue;}
+        const result=await kedoOrderFinanceTryFund_(c,link);
+        if(!result.funded){
+          await c.query(`UPDATE hr.kedo_order_finance_links SET missing_amount=$2 WHERE document_id=$1`,[link.document_id,Math.max(0,Number(link.amount)-result.available)]);
+          if(!link.notice_sent)notice={id:link.document_id,employee:link.employee,amount:Number(link.amount),available:result.available};
+        }
+        await c.query('COMMIT');
+      }catch(e){await c.query('ROLLBACK').catch(()=>{});console.error('[KEDO ORDER FIN] pending',row.document_id,e.message)}finally{c.release()}
+      if(notice)await kedoOrderNotify_(notice);
     }
-    if(!job.rowCount || !job.rows[0].pdf_bytes)throw Object.assign(new Error('Не удалось зафиксировать PDF'),{status:409});
-    res.set('Cache-Control','no-store').json({success:true,id,pdf_base64:job.rows[0].pdf_bytes.toString('base64'),sha256:job.rows[0].pdf_sha256,verification_status:job.rows[0].sign_status});
-  }catch(e){hrError_(res,e)}
-});
-app.post('/hr/trips/sign-submit',hrApiGuard_,hrSignSessionDirector_,async(req,res)=>{
+    // The very same COMPLETED documents exposed by /hr/kedo-document-orders/summary.
+    const rows=await hrKedoOrderRows_();
+    const ftLegalEntities=await kedoOrderFinanceLegalEntities_();
+    for(const order of rows){
+      if(order.raw_status!=='COMPLETED'||!KEDO_DRIVE_UUID_RE_.test(order.id))continue;
+      // В ФТ контрагент — командированный (mission_person), а не автор employee.
+      const missionPerson=String(order.mission_person||'').trim();
+      if(!missionPerson){console.warn('[KEDO ORDER FIN] MISSING_MISSION_PERSON',order.id);continue;}
+      // Исправляем уже созданные ФТ по стабильной связи документа КЭДО с FT.
+      // Новые ФТ здесь НЕ создаются; чужие/ручные строки не затрагиваются.
+      const purpose=kedoOrderPaymentPurpose_(order);
+      const oldPurpose='Служебная командировка: '+(order.travel_route||'');
+      const corrected=await pool.query(`UPDATE public.ft f SET contractor=$2,
+          pay_purpose=CASE WHEN f.pay_purpose=$3 AND f.sum_ft=$5 THEN $4 ELSE f.pay_purpose END
+        FROM hr.kedo_order_finance_links l
+        WHERE l.document_id=$1::uuid AND l.id_ft=f.id_ft
+          AND f.source_type='KEDO_ORDER'
+          AND (f.contractor IS DISTINCT FROM $2 OR (f.pay_purpose=$3 AND f.sum_ft=$5 AND f.pay_purpose IS DISTINCT FROM $4))
+          RETURNING f.id_ft`,[order.id,missionPerson,oldPurpose,purpose,order.total_amount]);
+      if(corrected.rowCount)console.log('[KEDO ORDER FIN] CONTRACTOR_FIXED',order.id,corrected.rows[0].id_ft);
+      const entity=kedoOrderFinanceEntity_(order.legal_entity,ftLegalEntities);
+      const amount=Number(order.total_amount);
+      if(!entity){console.warn('[KEDO ORDER FIN] UNKNOWN_ENTITY',order.id,order.legal_entity);continue;}
+      if(!Number.isFinite(amount)||amount<=0){console.warn('[KEDO ORDER FIN] NO_PAYMENT',order.id);continue;}
+      const c=await pool.connect();let notice=null;
+      try{
+        await c.query('BEGIN');
+        await c.query('SELECT pg_advisory_xact_lock(hashtext($1))',[order.id]);
+        if((await c.query('SELECT 1 FROM hr.kedo_order_finance_links WHERE document_id=$1::uuid',[order.id])).rowCount){await c.query('ROLLBACK');continue;}
+        const ft=await c.query(`INSERT INTO public.ft
+          (id_ft,input_date,input_name,legal_entity,"object",contractor,pay_purpose,dds_article,contract_no,invoice_no,invoice_date,sum_ft,source_type)
+          VALUES('FT'||nextval('public.ft_id_seq'),now(),'e_gulsara',$1,'Командировка',$2,$3,'103. Командировочные','Без договора',$4,(now() AT TIME ZONE 'Asia/Almaty')::date,$5,'KEDO_ORDER') RETURNING id_ft`,
+          [entity,missionPerson,purpose,String(order.order_number||'Приказ'),amount]);
+        const idFt=ft.rows[0].id_ft;
+        const z=await c.query(`INSERT INTO public.zvk(id_ft,id_zvk,zvk_date,zvk_name,to_pay,request_flag)
+          VALUES($1,'ZFT'||nextval('public.zvk_id_seq'),now(),'a_zaitova',$2,'Да') RETURNING id`,[idFt,amount]);
+        const zid=z.rows[0].id;
+        await c.query(`INSERT INTO public.zvk_status(zvk_row_id,status_time,src_d,money_type)
+          VALUES($1,now(),$2,NULL)`,[zid,entity]);
+        await c.query(`INSERT INTO hr.kedo_order_finance_links(document_id,id_ft,zvk_row_id,amount,legal_entity,employee)
+          VALUES($1::uuid,$2,$3,$4,$5,$6)`,[order.id,idFt,zid,amount,entity,order.employee]);
+        const result=await kedoOrderFinanceTryFund_(c,{document_id:order.id,id_ft:idFt,zvk_row_id:zid,registry_id:null,amount,legal_entity:entity,employee:order.employee});
+        if(!result.funded){
+          await c.query(`UPDATE hr.kedo_order_finance_links SET missing_amount=$2 WHERE document_id=$1::uuid`,[order.id,Math.max(0,amount-result.available)]);
+          notice={id:order.id,employee:order.employee,amount,available:result.available};
+        }
+        await c.query('COMMIT');
+        console.log('[KEDO ORDER FIN] CREATED',order.id,idFt,result.funded?'FUNDED':'WAITING');
+      }catch(e){await c.query('ROLLBACK').catch(()=>{});console.error('[KEDO ORDER FIN] create',order.id,e.message)}finally{c.release()}
+      if(notice)await kedoOrderNotify_(notice);
+    }
+  }catch(e){console.error('[KEDO ORDER FIN] run',e.message)}
+  finally{kedoOrderFinanceBusy_=false;}
+}
+async function kedoOrderNotify_(n){
   try{
-    const {id:idRaw,cms_base64}=req.body||{};
-    const login=req.hrSignerLogin,id=hrClean_(idRaw,80);
-    // NCALayer может вернуть DER-CMS как Base64 или PEM (BEGIN CMS/PKCS7).
-    // Приводим представление к DER, не изменяя подписанные байты контейнера.
-    if(typeof cms_base64!=='string'||cms_base64.length>8_000_000)
-      throw Object.assign(new Error('Неверный формат CMS: ожидается строка'),{status:400});
-    let cmsText=cms_base64.trim();
-    if(/^-----BEGIN (CMS|PKCS7)-----/.test(cmsText)) {
-      const pem=cmsText.match(/^-----BEGIN (CMS|PKCS7)-----\s*([A-Za-z0-9+/=\s]+?)\s*-----END \1-----\s*$/);
-      if(!pem)throw Object.assign(new Error('Неверный формат PEM CMS'),{status:400});
-      cmsText=pem[2];
-    }
-    cmsText=cmsText.replace(/\s/g,'');
-    if(cmsText.length<100||cmsText.length%4!==0||!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(cmsText))
-      throw Object.assign(new Error('Неверный формат Base64 CMS'),{status:400});
-    const cms=Buffer.from(cmsText,'base64');
-    if(cms.length<50||cms[0]!==0x30)throw Object.assign(new Error('Не распознано DER CMS'),{status:400});
-    const q=await pool.query(`SELECT j.*,r.status AS trip_status FROM hr.trip_order_signature_jobs j
-      JOIN hr.trip_requests r ON r.id=j.trip_request_id WHERE r.request_no=$1`,[id]);
-    if(!q.rowCount||!['submitted','approved'].includes(q.rows[0].trip_status))throw Object.assign(new Error('Сначала подготовьте PDF заявки'),{status:409});
-    const job=q.rows[0];
-    if(job.cms_bytes)throw Object.assign(new Error('Для этой заявки CMS уже сохранён'),{status:409});
-    const result=await hrSigVerifyAttached_(cms,job.pdf_bytes);
-    if(!result.ok)throw Object.assign(new Error('CMS не прошёл криптографическую проверку: '+result.error),{status:422});
-    const saved=await pool.query(`UPDATE hr.trip_order_signature_jobs
-      SET cms_bytes=$2, sign_status='crypto_verified_pending_trust', signer_login=$3, crypto_verified=true, trust_verified=false, updated_at=now()
-      WHERE id=$1 AND cms_bytes IS NULL RETURNING id`,
-      [job.id,cms,login]);
-    if(!saved.rowCount)throw Object.assign(new Error('Подпись уже сохранена'),{status:409});
-    res.json({success:true,verification_status:'crypto_verified_pending_trust',message:'CMS сохранён после криптографической проверки PDF и текущей OCSP-проверки SDK. Личность подписанта, принадлежность ЭЦП ТОО, полномочия и архивная проверка на дату подписания ещё не подтверждены; юридический статус приказа ожидает проверки.'});
-  }catch(e){hrError_(res,e)}
-});
-app.get('/hr/trips/sign-file',hrApiGuard_,hrSignSessionDirector_,async(req,res)=>{
- try{
-  const id=hrClean_(req.query.id,80);
-  const q=await pool.query(`SELECT j.cms_bytes FROM hr.trip_order_signature_jobs j
-    JOIN hr.trip_requests r ON r.id=j.trip_request_id WHERE r.request_no=$1`,[id]);
-  if(!q.rowCount||!q.rows[0].cms_bytes)throw Object.assign(new Error('CMS пока нет'),{status:404});
-  res.set('Cache-Control','no-store').json({success:true,filename:'HR_Order_'+id.replace(/[^a-zA-Z0-9_-]/g,'_')+'.pdf.cms',base64:q.rows[0].cms_bytes.toString('base64'),sha256:hrSigCrypto_.createHash('sha256').update(q.rows[0].cms_bytes).digest('hex')});
- }catch(e){hrError_(res,e)}
-});
+    const sent=await telegramNsTripShortfall_(n.employee,n.amount,n.available);
+    if(sent?.sent)await pool.query(`UPDATE hr.kedo_order_finance_links SET notice_sent=true WHERE document_id=$1::uuid`,[n.id]);
+  }catch(e){console.warn('[KEDO ORDER FIN] notice',n.id,e.message)}
+}
+if(KEDO_ORDER_FINANCE_ENABLED_){
+  setTimeout(()=>void kedoOrderFinanceRun_(),15000).unref?.();
+  setInterval(()=>void kedoOrderFinanceRun_(),60000).unref?.();
+}
 
+// LOCAL_TRIPS_ONLY: отключены все KEDO HR endpoints.
+app.use('/hr/kedo-', (req,res)=>res.status(410).json({success:false,error:'KEDO_INTEGRATION_DISABLED'}));
 
+// KEDO: заявления «Служебная командировка» -> схема hr.
+// Новый API: /api/v1/hr/applications/management
+// Работает независимо от удалённого старого модуля HR/ЭЦП.
+// Все произвольные переменные и 1–5 мест проживания хранятся как JSONB.
+// ENV: KEDO_BASE_URL, KEDO_USER_TOKEN, KEDO_SYNC_FROM,
+//      KEDO_SYNC_INTERVAL_MINUTES, KEDO_APPLICATION_TYPE_IDS (необязательно).
 // =====================================================
-// KEDO (Dudocs) -> PostgreSQL: только сохранение исходных данных.
-// Без расчета командировочных; изменения шаблонов сохраняются в JSONB.
-// ENV: KEDO_BASE_URL, KEDO_USER_TOKEN, KEDO_SYNC_FROM (YYYY-MM-DD),
-//      KEDO_SYNC_INTERVAL_MINUTES (default 30), KEDO_DOCUMENT_TYPE_IDS (optional).
-// Никаких публичных маршрутов для запуска синхронизации и выдачи токена.
-// =====================================================
+
+// FINANCIAL IMPORT IS OPT-IN. Writes to FT and Registry when explicitly enabled
+// using KEDO_FINANCE_AUTO_SYNC=true. Never auto-create an uncalculable payment.
+function kedoFinanceCompute_(v,raw){
+  const pick=(...keys)=>{for(const k of keys){if(v[k]!==null&&v[k]!==undefined&&String(v[k]).trim()!=='')return v[k]}return null};
+  const category=String(pick('position_type','position_category','employee_category','category','job_type')||'').toLowerCase();
+  const rank=/началь|заместител|руководител[ьи] структурн|руководител[ьи] подразделен/.test(category)?'head':
+    /специал|аналитик|инженер/.test(category)?'specialist':
+    /руководств|^директор|генеральн.*директор|исполнительн.*директор|управляющ.*директор/.test(category)?'leader':null;
+  const start=String(pick('trip_start_date','mission_start_date')||raw.start_date||'');
+  const end=String(pick('trip_end_date','mission_end_date')||raw.end_date||'');
+  const date=s=>/^\d{2}\.\d{2}\.\d{4}$/.test(s)?s.slice(6)+'-'+s.slice(3,5)+'-'+s.slice(0,2):s.slice(0,10);
+  const date1=date(start),date2=date(end);
+  const from=Date.parse(date1+'T00:00:00Z'),to=Date.parse(date2+'T00:00:00Z');
+  const n=x=>{if(x===null||x===undefined||String(x).trim()==='')return null;const out=Number(String(x).replace(/\s/g,'').replace(',','.'));return Number.isFinite(out)?out:null};
+  const stated=n(pick('trip_days_count','mission_days_count','gen_days','days_count'));
+  const days=stated===null?Math.round((to-from)/86400000)+1:stated;
+  if(!rank||!Number.isInteger(days)||days<=0||!Number.isFinite(from)||!Number.isFinite(to)||to<from) return null;
+  const daily={leader:4,head:3,specialist:2};
+  const hotel={leader:[10,7,5,3],head:[7,4,4,3],specialist:[4,3,3,3]};
+  const ordinal=['first','second','third','fourth','fifth'];
+  let nightsTotal=0,lodging=0,found=false;
+  for(let i=1;i<=5;i++){
+    const city=pick('type'+i,'city'+i,'city_'+i);
+    const rawType=pick('living_'+i,'living'+i,'city_type'+i);
+    const night=n(pick(ordinal[i-1],i===4?'forth':'__none__','days'+i,'nights'+i));
+    if(city===null&&rawType===null&&night===null)continue;
+    const match=String(rawType||'').trim().toLowerCase().match(/^(?:тип\s*)?([1-4])$/);
+    if(!city||!match||!Number.isInteger(night)||night<0)return null;
+    lodging+=night*hotel[rank][Number(match[1])-1]*4325;
+    nightsTotal+=night;found=true;
+  }
+  if(!found||nightsTotal>days)return null;
+  const total=days*daily[rank]*4325+lodging;
+  if(!Number.isSafeInteger(total)||total<=0)return null;
+  return {total,start:date1,end:date2};
+}
+
+// Реестр создаётся ТОЛЬКО после полного выделения денег из пула.
+// Обе операции (выделение и создание Реестра) выполняются в одной транзакции.
+async function kedoCreateFundedRegistry_(client, zid, idFt, idZvk, sourceName, amount, legalEntity = 'Сервис НС', moneyType = 'Тек'){
+  if (!sourceName || !String(sourceName).trim()) throw new Error('KEDO: Источник Объект пустой, создание Реестра запрещено');
+  const data = {total: amount};
+  const adequate = {source_name: sourceName};
+  const z = {rows:[{id_zvk:idZvk}]};
+  const head=await client.query(`INSERT INTO public.request_head
+   (created_by,total_amount,items_count,approve_ermek_status,approve_ermek_name,approve_ermek_time,
+    workflow_stage,agree_status)
+   VALUES('a_zaitova',$1,1,'Согласовано','Авто KEDO',now(),'Оплата Арай','Согласовано') RETURNING id`,[data.total]);
+  const requestId=head.rows[0].id;
+  await client.query(`INSERT INTO public.request_items
+   (request_id,zvk_row_id,id_ft,id_zvk,object,contractor,pay_purpose,dds_article,
+    contract_no,invoice_no,invoice_date,invoice_pdf,src_d,src_o,money_type,to_pay)
+   SELECT $1,$2,id_ft,$7,"object",contractor,pay_purpose,dds_article,
+    contract_no,invoice_no,invoice_date,invoice_pdf,$3,$4,$8,$5
+   FROM public.ft WHERE id_ft=$6`,[requestId,zid,legalEntity,adequate?.source_name||null,data.total,idFt,z.rows[0].id_zvk,moneyType]);
+  const registry=await client.query(`INSERT INTO public.registry_head
+   (created_by,workflow_stage,agree_status,archive_flag,total_amount,items_count)
+   VALUES('a_zaitova','Оплата Арай','Согласовано','Нет',$1,1) RETURNING id`,[data.total]);
+  const registryId=registry.rows[0].id;
+  await client.query(`INSERT INTO public.registry_items
+   (registry_id,zvk_row_id,id_ft,id_zvk,object,contractor,pay_purpose,dds_article,
+    contract_no,invoice_no,invoice_date,invoice_pdf,src_d,src_o,to_pay)
+   SELECT $1,$2,id_ft,$3,"object",contractor,pay_purpose,dds_article,
+    contract_no,invoice_no,invoice_date,invoice_pdf,$4,$5,$6 FROM public.ft WHERE id_ft=$7`,
+   [registryId,zid,z.rows[0].id_zvk,legalEntity,adequate?.source_name||null,data.total,idFt]);
+  await markRowsAsRegistryCreated(client,[zid]);
+  return registryId;
+}
+
+let kedoFinanceReconcileInFlight_ = null;
+function kedoFinanceReconcile_(){
+  if (kedoFinanceReconcileInFlight_) return kedoFinanceReconcileInFlight_;
+  const task = kedoFinanceReconcileCore_();
+  kedoFinanceReconcileInFlight_ = task;
+  void task.finally(() => {
+    if (kedoFinanceReconcileInFlight_ === task) kedoFinanceReconcileInFlight_ = null;
+  }).catch(() => {});
+  return task;
+}
+
+// Once a funding pool mutation has COMMITTED, reconcile without waiting for Dudocs.
+// Never interfere with the success response or roll back an already committed change.
+function kedoFinanceOnPoolChange_(context){
+  setImmediate(() => { void hrLocalFinanceReconcile_().catch(e=>console.error('[HR FIN] Pool retry:',context,e.message)); });
+  if(KEDO_ORDER_FINANCE_ENABLED_)setImmediate(()=>void kedoOrderFinanceRun_());
+  return; // LOCAL_TRIPS_ONLY: KEDO financial auto-sync disabled
+  setImmediate(() => {
+    void kedoFinanceReconcile_().catch(e =>
+      console.error('[KEDO FIN] INSTANT RECONCILE ERROR', context, e.message)
+    );
+  });
+}
+
+async function kedoFinanceReconcileCore_(){
+ const pending=await pool.query(`SELECT l.application_id::text AS id,l.zvk_row_id,l.id_ft,l.registry_id,z.id_zvk,l.amount
+   FROM hr.kedo_finance_links l
+   JOIN public.zvk z ON z.id=l.zvk_row_id WHERE l.missing_amount>0 ORDER BY l.created_at LIMIT 100`);
+ for(const row of pending.rows){
+  const c=await pool.connect();
+  try{
+   await c.query('BEGIN');
+   await c.query('SELECT pg_advisory_xact_lock(hashtext($1))',[row.id]);
+   const current=await c.query(`SELECT missing_amount,registry_id,zvk_row_id,amount
+     FROM hr.kedo_finance_links WHERE application_id=$1::uuid FOR UPDATE`,[row.id]);
+   if (!current.rowCount || Number(current.rows[0].missing_amount) <= 0) {
+     await c.query('ROLLBACK'); continue;
+   }
+   row.registry_id = current.rows[0].registry_id;
+   row.zvk_row_id = current.rows[0].zvk_row_id;
+   row.amount = current.rows[0].amount;
+   const pools=await c.query(`SELECT p.id,p.source_name,
+     p.amount-COALESCE((SELECT SUM(a.amount) FROM public.zvk_funding_pool_allocations a WHERE a.funding_pool_id=p.id),0) AS free
+     FROM public.draft_funding_pool p
+     WHERE p.is_active=true AND p.parent_pool_id IS NOT NULL
+       AND lower(trim(p.legal_entity))=lower('Сервис НС')
+       AND lower(trim(p.object_name))=lower('Командировка')
+       AND lower(trim(p.money_type))=lower('Тек')
+       AND NULLIF(btrim(p.source_name), '') IS NOT NULL
+     ORDER BY free DESC,p.id FOR UPDATE OF p`);
+   const chosen=pools.rows.find(p=>Number(p.free)>=Number(row.amount));
+   if(!chosen){await c.query('ROLLBACK');continue;}
+   await c.query(`INSERT INTO public.zvk_funding_pool_allocations(zvk_row_id,funding_pool_id,amount,created_by)
+     VALUES($1,$2,$3,'KEDO') ON CONFLICT(zvk_row_id,funding_pool_id) DO NOTHING`,[row.zvk_row_id,chosen.id,row.amount]);
+   await c.query(`UPDATE public.zvk_status SET src_o=$2,src_d='Сервис НС'
+     WHERE zvk_row_id=$1`,[row.zvk_row_id,chosen.source_name]);
+   await c.query(`UPDATE public.request_items SET src_o=$2,src_d='Сервис НС'
+     WHERE zvk_row_id=$1`,[row.zvk_row_id,chosen.source_name]);
+   await c.query(`UPDATE public.registry_items SET src_o=$2,src_d='Сервис НС'
+     WHERE zvk_row_id=$1`,[row.zvk_row_id,chosen.source_name]);
+   // До появления финансирования registry_id должен оставаться NULL.
+   // Когда источник определён, создаём Реестр в той же транзакции.
+   if (!row.registry_id) {
+     const newRegistryId=await kedoCreateFundedRegistry_(c,row.zvk_row_id,row.id_ft,row.id_zvk,chosen.source_name,Number(row.amount));
+     await c.query(`UPDATE hr.kedo_finance_links SET registry_id=$2 WHERE application_id=$1::uuid`,[row.id,newRegistryId]);
+   }
+   await c.query(`UPDATE hr.kedo_finance_links SET missing_amount=0 WHERE application_id=$1::uuid`,[row.id]);
+   await c.query('COMMIT');
+   console.log('[KEDO FIN] FUNDED',row.id,chosen.id);
+  }catch(e){await c.query('ROLLBACK').catch(()=>{});console.error('[KEDO FIN] RECONCILE',row.id,e.message)}
+  finally{c.release()}
+ }
+}
+
+async function kedoFinanceSync_(){
+  await kedoFinanceReconcile_();
+  // Retry an undelivered shortfall alert without sending duplicates after success.
+  const unsent=await pool.query(`SELECT f.application_id::text AS id,f.amount,
+      f.missing_amount,a.employee_full_name
+    FROM hr.kedo_finance_links f JOIN hr.kedo_applications a USING(application_id)
+    WHERE f.missing_amount>0 AND f.notice_sent=false ORDER BY f.created_at LIMIT 30`);
+  for(const n of unsent.rows){
+    try{
+      const result=await telegramNsTripShortfall_(n.employee_full_name,Number(n.amount),Number(n.amount)-Number(n.missing_amount));
+      if(result?.sent) await pool.query('UPDATE hr.kedo_finance_links SET notice_sent=true WHERE application_id=$1::uuid',[n.id]);
+    }catch(e){console.warn('[KEDO FIN] Notice pending',n.id,e.message)}
+  }
+  const applications=await pool.query(`SELECT application_id::text AS id, employee_full_name,
+     application_values, start_date, end_date, status, files_metadata
+     FROM hr.kedo_applications a WHERE status='COMPLETED'
+       AND a.sent_at >= $1::timestamptz
+       AND a.application_id = $2::uuid
+       AND NOT EXISTS(SELECT 1 FROM hr.kedo_finance_links f WHERE f.application_id=a.application_id)
+     ORDER BY sent_at, application_id LIMIT 50`,
+    [process.env.KEDO_FINANCE_START_DATE || '2099-01-01', process.env.KEDO_FINANCE_ONLY_APPLICATION_ID]);
+  for(const a of applications.rows){
+    const data=kedoFinanceCompute_(a.application_values||{},a);
+    if(!data){console.warn('[KEDO FIN] SKIP_NO_CALC',a.id);continue;}
+    const employee=String(a.employee_full_name||a.application_values?.employee||'').trim();
+    if(!employee){console.warn('[KEDO FIN] SKIP_NO_EMPLOYEE',a.id);continue;}
+    const client=await pool.connect();let notice=null;
+    try{
+      await client.query('BEGIN');
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))',[a.id]);
+      const exists=await client.query('SELECT 1 FROM hr.kedo_finance_links WHERE application_id=$1::uuid',[a.id]);
+      if(exists.rowCount){await client.query('ROLLBACK');continue;}
+      // Conservative free balance: never allocate a pool that does not cover full amount.
+      // Paid historical allocations are counted too: this avoids accidental overspending.
+      const funds=await client.query(`SELECT p.id,p.source_name,
+          (p.amount-COALESCE((SELECT SUM(a.amount) FROM public.zvk_funding_pool_allocations a WHERE a.funding_pool_id=p.id),0)) AS free
+        FROM public.draft_funding_pool p
+        WHERE p.is_active=true AND p.parent_pool_id IS NOT NULL
+          AND lower(trim(p.legal_entity))=lower('Сервис НС')
+          AND lower(trim(p.object_name))=lower('Командировка')
+          AND lower(trim(p.money_type))=lower('Тек')
+          AND NULLIF(btrim(p.source_name), '') IS NOT NULL
+        ORDER BY free DESC,p.id FOR UPDATE OF p`);
+      const adequate=funds.rows.find(p=>Number(p.free)>=data.total)||null;
+      const available=Math.max(0,...funds.rows.map(p=>Number(p.free)||0));
+      const missing=adequate?0:Math.max(0,data.total-available);
+      const pdfs=Array.isArray(a.files_metadata)?a.files_metadata:[];
+      const pdf=pdfs.find(f=>String(f.key||'').endsWith('/print_form.pdf')&&f.link)
+        ||pdfs.find(f=>f.type==='application/pdf'&&f.link);
+      const pdfLink=pdf&&typeof pdf.link==='string'&&pdf.link.startsWith('https://sns.doodocs.kz/')?pdf.link:null;
+      const ft=await client.query(`INSERT INTO public.ft
+       (id_ft,input_date,input_name,legal_entity,"object",contractor,pay_purpose,dds_article,contract_no,invoice_no,invoice_date,invoice_pdf,sum_ft,source_type)
+       VALUES ('FT'||nextval('public.ft_id_seq'),now(),'e_gulsara','Сервис НС','Командировка',
+         $1,$2,'103. Командировочные','Без договора','Приказ',(now() AT TIME ZONE 'Asia/Almaty')::date,$3,$4,'KEDO')
+       RETURNING id_ft`,[employee,'Служебная командировка с '+data.start+' по '+data.end,null,data.total]);
+      const idFt=ft.rows[0].id_ft;
+      const z=await client.query(`INSERT INTO public.zvk(id_ft,id_zvk,zvk_date,zvk_name,to_pay,request_flag)
+       VALUES($1,'ZFT'||nextval('public.zvk_id_seq'),now(),'a_zaitova',$2,'Да') RETURNING id,id_zvk`,[idFt,data.total]);
+      const zid=z.rows[0].id;
+      await client.query(`INSERT INTO public.zvk_status(zvk_row_id,status_time,src_d,src_o,money_type)
+       VALUES($1,now(),'Сервис НС',$2,'Тек')`,[zid,adequate?.source_name||null]);
+      if(adequate){await client.query(`INSERT INTO public.zvk_funding_pool_allocations
+       (zvk_row_id,funding_pool_id,amount,created_by) VALUES($1,$2,$3,'KEDO')`,[zid,adequate.id,data.total]);}
+      // Без источника финансирования оставляем заявку только в ФТ.
+      // Создание Реестра перенесено в kedoFinanceReconcile_ после поступления денег.
+      const registryId = adequate
+        ? await kedoCreateFundedRegistry_(client,zid,idFt,z.rows[0].id_zvk,adequate.source_name,data.total)
+        : null;
+      await client.query(`INSERT INTO hr.kedo_finance_links
+       (application_id,id_ft,zvk_row_id,registry_id,amount,missing_amount)
+       VALUES($1::uuid,$2,$3,$4,$5,$6)`,[a.id,idFt,zid,registryId,data.total,missing]);
+      await client.query('COMMIT');
+      if(missing>0)notice={employee,amount:data.total,available,applicationId:a.id};
+      console.log('[KEDO FIN] CREATED',a.id,idFt,z.rows[0].id_zvk,'missing',missing);
+    }catch(e){await client.query('ROLLBACK').catch(()=>{});console.error('[KEDO FIN] ERROR',a.id,e.message)}
+    finally{client.release()}
+    if(notice){try{
+       const sent=await telegramNsTripShortfall_(notice.employee,notice.amount,notice.available);
+       if(sent?.sent)await pool.query('UPDATE hr.kedo_finance_links SET notice_sent=true WHERE application_id=$1::uuid',[notice.applicationId]);
+    }catch(e){console.warn('[KEDO FIN] Telegram failed',e.message)}}
+  }
+}
+
 const KEDO_ROOT_ = String(process.env.KEDO_BASE_URL || '').trim().replace(/\/+$/, '');
 const KEDO_TOKEN_ = String(process.env.KEDO_USER_TOKEN || '').trim();
 let kedoSyncBusy_ = false;
@@ -18733,9 +20512,7 @@ async function kedoRequest_(endpoint) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 25000);
   try {
-    const url = KEDO_ROOT_ + '/api/v1/hr/documents/management' + endpoint;
-    const response = await fetch(url, {
-      method: 'GET',
+    const response = await fetch(KEDO_ROOT_ + '/api/v1/hr/applications/management' + endpoint, {
       headers: { Authorization: 'User-Token ' + KEDO_TOKEN_, Accept: 'application/json' },
       signal: controller.signal
     });
@@ -18746,54 +20523,56 @@ async function kedoRequest_(endpoint) {
   } finally { clearTimeout(timeout); }
 }
 
-async function kedoEnsureDb_() {
-  await pool.query(`CREATE SCHEMA IF NOT EXISTS hr`);
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS hr.kedo_document_types (
-      document_type_id text PRIMARY KEY,
-      title text,
-      variables jsonb NOT NULL DEFAULT '[]'::jsonb,
-      raw_data jsonb NOT NULL DEFAULT '{}'::jsonb,
-      synced_at timestamptz NOT NULL DEFAULT now()
-    )`);
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS hr.kedo_documents (
-      document_id text PRIMARY KEY,
-      document_type_id text NOT NULL,
-      document_type text,
-      document_number text,
-      document_date text,
-      status text,
-      employee_full_name text,
-      external_employee_id text,
-      organization_title text,
-      external_organization_id text,
-      doodocs_hr_link text,
-      document_variables jsonb NOT NULL DEFAULT '[]'::jsonb,
-      document_values jsonb NOT NULL DEFAULT '{}'::jsonb,
-      raw_data jsonb NOT NULL DEFAULT '{}'::jsonb,
-      synced_at timestamptz NOT NULL DEFAULT now()
-    )`);
-  // Совместимость с ранее созданными hr.kedo_* таблицами.
-  // Не трогаем hr.trip_requests / hr.trip_documents.
-  await pool.query(`ALTER TABLE hr.kedo_document_types ADD COLUMN IF NOT EXISTS raw_data jsonb NOT NULL DEFAULT '{}'::jsonb`);
-  await pool.query(`ALTER TABLE hr.kedo_document_types ADD COLUMN IF NOT EXISTS synced_at timestamptz NOT NULL DEFAULT now()`);
-  await pool.query(`ALTER TABLE hr.kedo_documents ADD COLUMN IF NOT EXISTS document_type text`);
-  await pool.query(`ALTER TABLE hr.kedo_documents ADD COLUMN IF NOT EXISTS doodocs_hr_link text`);
-  await pool.query(`ALTER TABLE hr.kedo_documents ADD COLUMN IF NOT EXISTS document_variables jsonb NOT NULL DEFAULT '[]'::jsonb`);
-  await pool.query(`ALTER TABLE hr.kedo_documents ADD COLUMN IF NOT EXISTS raw_data jsonb NOT NULL DEFAULT '{}'::jsonb`);
-  await pool.query(`ALTER TABLE hr.kedo_documents ADD COLUMN IF NOT EXISTS synced_at timestamptz NOT NULL DEFAULT now()`);
-  await pool.query(`CREATE INDEX IF NOT EXISTS kedo_documents_type_idx ON hr.kedo_documents (document_type_id)`);
-  await pool.query(`CREATE INDEX IF NOT EXISTS kedo_documents_status_idx ON hr.kedo_documents (status)`);
-  await pool.query(`CREATE INDEX IF NOT EXISTS kedo_documents_values_gin ON hr.kedo_documents USING GIN (document_values)`);
+// KEDO -> FT link: stable and unique, payment status read from zvk_pay.
+async function kedoFinanceEnsure_(){
+  await pool.query(`CREATE TABLE IF NOT EXISTS hr.kedo_finance_links (
+    application_id uuid PRIMARY KEY REFERENCES hr.kedo_applications(application_id),
+    id_ft text UNIQUE,
+    zvk_row_id bigint UNIQUE,
+    registry_id bigint,
+    amount numeric(18,2),
+    missing_amount numeric(18,2) NOT NULL DEFAULT 0,
+    notice_sent boolean NOT NULL DEFAULT false,
+    created_at timestamptz NOT NULL DEFAULT now()
+  )`);
 }
 
-// KEDO может возвращать дату 07.10.2026; PostgreSQL DATE требует ISO-формат.
-function kedoIsoDate_(value) {
-  if (!value) return null;
-  const v = String(value).trim();
-  const match = /^(\d{2})\.(\d{2})\.(\d{4})$/.exec(v);
-  return match ? `${match[3]}-${match[2]}-${match[1]}` : v;
+async function kedoEnsureDb_() {
+  await pool.query(`CREATE SCHEMA IF NOT EXISTS hr`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS hr.kedo_application_types (
+    type_id uuid PRIMARY KEY,
+    title text,
+    variables jsonb NOT NULL DEFAULT '[]'::jsonb,
+    raw_data jsonb NOT NULL DEFAULT '{}'::jsonb,
+    synced_at timestamptz NOT NULL DEFAULT now()
+  )`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS hr.kedo_applications (
+    application_id uuid PRIMARY KEY,
+    type_id uuid NOT NULL,
+    type_title text,
+    status text,
+    sent_at timestamptz,
+    start_date timestamptz,
+    end_date timestamptz,
+    employee_full_name text,
+    external_employee_id text,
+    department_title text,
+    external_department_id text,
+    organization_title text,
+    external_organization_id text,
+    doodocs_hr_link text,
+    variables jsonb NOT NULL DEFAULT '[]'::jsonb,
+    application_values jsonb NOT NULL DEFAULT '{}'::jsonb,
+    raw_data jsonb NOT NULL DEFAULT '{}'::jsonb,
+    print_form_key text,
+    print_form_link text,
+    files_metadata jsonb NOT NULL DEFAULT '[]'::jsonb,
+    synced_at timestamptz NOT NULL DEFAULT now()
+  )`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS kedo_applications_type_idx ON hr.kedo_applications(type_id)`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS kedo_applications_status_idx ON hr.kedo_applications(status)`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS kedo_applications_values_gin ON hr.kedo_applications USING GIN(application_values)`);
+  await kedoFinanceEnsure_();
 }
 
 async function kedoSync_() {
@@ -18805,77 +20584,104 @@ async function kedoSync_() {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(from)) throw new Error('Неверный KEDO_SYNC_FROM');
     await kedoEnsureDb_();
 
-    const configuredIds = String(process.env.KEDO_DOCUMENT_TYPE_IDS || '')
-      .split(',').map(v => v.trim()).filter(Boolean);
-    const typeResult = await kedoRequest_('/ext/document-types?title=' + encodeURIComponent('командир'));
-    const allowedIds = new Set(configuredIds);
-    for (const type of typeResult.elements) {
-      if (!type || !type.id) continue;
-      allowedIds.add(String(type.id));
-      await pool.query(`
-        INSERT INTO hr.kedo_document_types(document_type_id,title,variables,raw_data,synced_at)
-        VALUES($1,$2,$3::jsonb,$4::jsonb,now())
-        ON CONFLICT(document_type_id) DO UPDATE SET
-          title=EXCLUDED.title, variables=EXCLUDED.variables,
-          raw_data=EXCLUDED.raw_data, synced_at=now()`,
-        [String(type.id), type.title || null, JSON.stringify(type.variables || []), JSON.stringify(type)]);
+    // API не поддерживает поиск типов по названию, поэтому читаем все страницы.
+    const typeIds = new Set(String(process.env.KEDO_APPLICATION_TYPE_IDS || '')
+      .split(',').map(v => v.trim()).filter(v => /^[0-9a-f-]{36}$/i.test(v)));
+    let typeOffset = 0;
+    for (let page = 0; page < 200; page++) {
+      const data = await kedoRequest_('/ext/application-types?limit=100&offset=' + typeOffset);
+      for (const type of data.elements) {
+        if (!type || !type.id || String(type.title || '').trim().toLowerCase() !== 'служебная командировка') continue;
+        typeIds.add(String(type.id));
+        await pool.query(`INSERT INTO hr.kedo_application_types(type_id,title,variables,raw_data,synced_at)
+          VALUES($1,$2,$3::jsonb,$4::jsonb,now()) ON CONFLICT(type_id) DO UPDATE SET
+          title=EXCLUDED.title,variables=EXCLUDED.variables,raw_data=EXCLUDED.raw_data,synced_at=now()`,
+          [type.id, type.title || null, JSON.stringify(type.variables || []), JSON.stringify(type)]);
+      }
+      typeOffset += data.elements.length;
+      if (!data.elements.length || typeOffset >= Number(data.total || 0) || data.elements.length < 100) break;
     }
-    if (!allowedIds.size) {
-      console.warn('[KEDO] Нет типов приказов для синхронизации');
+    if (!typeIds.size) {
+      console.warn('[KEDO] Тип заявления «Служебная командировка» не найден');
       return;
     }
 
-    const limit = 50;
-    let saved = 0, offset = 0;
-    // Защита от бесконечного обхода при некорректной пагинации.
-    for (let page = 0; page < 10000; page++) {
-      const params = new URLSearchParams({status:'COMPLETED',created_at_start:from,limit:String(limit),offset:String(offset)});
-      const data = await kedoRequest_('/ext/documents?' + params.toString());
-      for (const doc of data.elements) {
-        if (!doc || !doc.id || !allowedIds.has(String(doc.document_type_id))) continue;
-        await pool.query(`
-          INSERT INTO hr.kedo_documents (
-            document_id,document_type_id,document_type,document_number,document_date,status,
-            employee_full_name,external_employee_id,organization_title,external_organization_id,
-            doodocs_hr_link,document_variables,document_values,raw_data,synced_at
+    let saved = 0;
+    for (const typeId of typeIds) {
+      let offset = 0;
+      for (let page = 0; page < 10000; page++) {
+        const params = new URLSearchParams({
+          type_id: typeId, status: 'COMPLETED', created_at_start: from,
+          limit: '50', offset: String(offset)
+        });
+        const data = await kedoRequest_('/ext/applications?' + params.toString());
+        console.log('[KEDO] Тип:', typeId, 'всего заявлений API:', data.total ?? data.elements.length);
+        for (const doc of data.elements) {
+          if (!doc || !doc.id || String(doc.type_id) !== typeId) continue;
+          const vars = doc.values && typeof doc.values === 'object' ? doc.values : {};
+          // Если вложенное значение location/multiple_text объект или массив, сохраняем его без преобразования.
+          let files = [];
+          let print = null;
+          try {
+            const result = await kedoRequest_('/applications/' + encodeURIComponent(String(doc.id)) + '/ext/files');
+            files = result.elements;
+            print = files.find(f => typeof f.key === 'string' && f.key.endsWith('/print_form.pdf')) || null;
+          } catch (fileErr) {
+            console.warn('[KEDO] Не удалось получить список файлов заявления:', String(doc.id), fileErr.message);
+          }
+          await pool.query(`INSERT INTO hr.kedo_applications (
+            application_id,type_id,type_title,status,sent_at,start_date,end_date,
+            employee_full_name,external_employee_id,department_title,external_department_id,
+            organization_title,external_organization_id,doodocs_hr_link,variables,
+            application_values,raw_data,print_form_key,print_form_link,files_metadata,synced_at
           ) VALUES (
-            $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14::jsonb,now()
-          ) ON CONFLICT(document_id) DO UPDATE SET
-            document_type_id=EXCLUDED.document_type_id,
-            document_type=EXCLUDED.document_type,
-            document_number=EXCLUDED.document_number,
-            document_date=EXCLUDED.document_date,
-            status=EXCLUDED.status,
-            employee_full_name=EXCLUDED.employee_full_name,
-            external_employee_id=EXCLUDED.external_employee_id,
-            organization_title=EXCLUDED.organization_title,
-            external_organization_id=EXCLUDED.external_organization_id,
-            doodocs_hr_link=EXCLUDED.doodocs_hr_link,
-            document_variables=EXCLUDED.document_variables,
-            document_values=EXCLUDED.document_values,
-            raw_data=EXCLUDED.raw_data,
-            synced_at=now()`,
-          [String(doc.id),String(doc.document_type_id),doc.document_type||null,
-           doc.document_number||null,kedoIsoDate_(doc.document_date),doc.status||null,
-           doc.employee_full_name||null,doc.external_employee_id||null,
-           doc.organization_title||null,doc.external_organization_id||null,
-           doc.doodocs_hr_link||null,JSON.stringify(doc.document_variables||[]),
-           JSON.stringify(doc.document_values||{}),JSON.stringify(doc)]);
-        saved++;
+            $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,
+            $15::jsonb,$16::jsonb,$17::jsonb,$18,$19,$20::jsonb,now()
+          ) ON CONFLICT(application_id) DO UPDATE SET
+            type_id=EXCLUDED.type_id,type_title=EXCLUDED.type_title,status=EXCLUDED.status,
+            sent_at=EXCLUDED.sent_at,start_date=EXCLUDED.start_date,end_date=EXCLUDED.end_date,
+            employee_full_name=EXCLUDED.employee_full_name,external_employee_id=EXCLUDED.external_employee_id,
+            department_title=EXCLUDED.department_title,external_department_id=EXCLUDED.external_department_id,
+            organization_title=EXCLUDED.organization_title,external_organization_id=EXCLUDED.external_organization_id,
+            doodocs_hr_link=EXCLUDED.doodocs_hr_link,variables=EXCLUDED.variables,
+            application_values=EXCLUDED.application_values,raw_data=EXCLUDED.raw_data,
+            print_form_key=COALESCE(EXCLUDED.print_form_key,hr.kedo_applications.print_form_key),
+            print_form_link=COALESCE(EXCLUDED.print_form_link,hr.kedo_applications.print_form_link),
+            files_metadata=CASE WHEN EXCLUDED.files_metadata = '[]'::jsonb
+              THEN hr.kedo_applications.files_metadata ELSE EXCLUDED.files_metadata END,
+            synced_at=now()`, [
+              doc.id, doc.type_id, doc.type_title || null, doc.status || null,
+              doc.sent_at || null, doc.start_date || null, doc.end_date || null,
+              doc.employee_full_name || null, doc.external_employee_id || null,
+              doc.department_title || null, doc.external_department_id || null,
+              doc.organization_title || null, doc.external_organization_id || null,
+              doc.link || null, JSON.stringify(doc.variables || []), JSON.stringify(vars),
+              JSON.stringify(doc), print?.key || null, print?.link || null, JSON.stringify(files)
+            ]);
+          saved++;
+        }
+        offset += data.elements.length;
+        if (!data.elements.length || offset >= Number(data.total || 0) || data.elements.length < 50) break;
       }
-      offset += data.elements.length;
-      if (!data.elements.length || offset >= Number(data.total || 0) || data.elements.length < limit) break;
     }
-    console.log('[KEDO] Синхронизация завершена, записей обработано:', saved);
+    console.log('[KEDO] Синхронизация заявлений завершена, обработано:', saved);
+    const finEnabled = false; // LOCAL_TRIPS_ONLY
+    const finDateSet = Boolean(process.env.KEDO_FINANCE_START_DATE);
+    const finIdValid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(String(process.env.KEDO_FINANCE_ONLY_APPLICATION_ID || ''));
+    console.log('[KEDO FIN] GATE', JSON.stringify({enabled:finEnabled,dateSet:finDateSet,applicationIdValid:finIdValid,build:SERVICE_NS_BUILD_ID}));
+    if (finEnabled && finDateSet && finIdValid) {
+      console.log('[KEDO FIN] SYNC START');
+      await kedoFinanceSync_();
+      console.log('[KEDO FIN] SYNC DONE');
+    }
+    try { await kedoDriveSyncSignedOrders_(); }
+    catch(e) { console.error('[KEDO DRIVE] SYNC ERROR', e.message); }
   } catch (error) {
-    console.error('[KEDO] Ошибка синхронизации:', error.message);
-  } finally {
-    kedoSyncBusy_ = false;
-  }
+    console.error('[KEDO] Ошибка синхронизации заявлений:', error.message);
+  } finally { kedoSyncBusy_ = false; }
 }
 
-if (KEDO_ROOT_ && KEDO_TOKEN_) {
-  // Отдельная синхронизация не должна мешать запуску основного сайта.
+if (false && KEDO_ROOT_ && KEDO_TOKEN_) { // LOCAL_TRIPS_ONLY: KEDO sync disabled
   setTimeout(() => { void kedoSync_(); }, 12000);
   const configuredMinutes = Number(process.env.KEDO_SYNC_INTERVAL_MINUTES || 30);
   const minutes = Number.isFinite(configuredMinutes) ? Math.max(5, configuredMinutes) : 30;
@@ -18883,8 +20689,1803 @@ if (KEDO_ROOT_ && KEDO_TOKEN_) {
 } else {
   console.log('[KEDO] Синхронизация выключена: задайте KEDO_BASE_URL и KEDO_USER_TOKEN');
 }
+
+// =====================================================
+// KEDO COMPLETED приказ -> Google Drive -> FT.invoice_pdf
+// Только фактически найденный связанный приказ. Без дублирования и
+// без изменений сумм/статусов/финансирования.
+// =====================================================
+let kedoDriveBusy_ = false;
+const KEDO_DRIVE_UUID_RE_ = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const KEDO_DRIVE_FOLDER_ = String(process.env.GOOGLE_DRIVE_FOLDER_ID||'').trim();
+function kedoDriveConfigured_(){
+  return Boolean(KEDO_ROOT_ && KEDO_TOKEN_ && (kedoGasBridgeEnabled_() || (
+    process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET &&
+    process.env.GOOGLE_REFRESH_TOKEN && KEDO_DRIVE_FOLDER_)));
+}
+// Optional Apps Script bridge for KEDO PDF storage, without Google OAuth on Render.
+function kedoGasBridgeEnabled_(){
+  return Boolean(String(process.env.KEDO_GAS_URL||'').trim() && String(process.env.KEDO_GAS_SECRET||'').length>=32 && KEDO_DRIVE_FOLDER_);
+}
+async function kedoGasUpload_(documentId,bytes){
+  if(!KEDO_DRIVE_UUID_RE_.test(documentId))throw new Error('KEDO_INVALID_DOCUMENT_ID');
+  const url=new URL(String(process.env.KEDO_GAS_URL||''));
+  if(url.origin!=='https://script.google.com'||!/^\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(url.pathname)||url.search||url.hash||url.username||url.password)throw new Error('KEDO_GAS_URL_INVALID');
+  const timestamp=String(Date.now());
+  const base64=bytes.toString('base64');
+  const digest=crypto.createHash('sha256').update(base64,'utf8').digest('hex');
+  const signature=crypto.createHmac('sha256',process.env.KEDO_GAS_SECRET).update([timestamp,documentId,KEDO_DRIVE_FOLDER_,digest].join('\n')).digest('hex');
+  const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({timestamp,documentId,folderId:KEDO_DRIVE_FOLDER_,base64,signature}),redirect:'manual',signal:AbortSignal.timeout(90000)});
+  let response=r;
+  if([301,302,303].includes(r.status)){
+    const next=new URL(r.headers.get('location')||'');
+    if(next.origin!=='https://script.googleusercontent.com'||next.username||next.password)throw new Error('KEDO_GAS_REDIRECT_INVALID');
+    response=await fetch(next,{redirect:'error',signal:AbortSignal.timeout(30000)});
+  }
+  if(!response.ok)throw new Error('KEDO_GAS_HTTP_'+response.status);
+  const j=await response.json();
+  if(!j.ok||! /^[A-Za-z0-9_-]{10,200}$/.test(String(j.fileId||'')))throw new Error('KEDO_GAS_'+String(j.error||'INVALID_RESPONSE').replace(/[^A-Z0-9_]/g,'').slice(0,80));
+  return j.fileId;
+}
+async function kedoDriveGoogleToken_(){
+  const form = new URLSearchParams({
+    client_id:process.env.GOOGLE_CLIENT_ID,
+    client_secret:process.env.GOOGLE_CLIENT_SECRET,
+    refresh_token:process.env.GOOGLE_REFRESH_TOKEN,
+    grant_type:'refresh_token'
+  });
+  const r=await fetch('https://oauth2.googleapis.com/token',{
+    method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},
+    body:form,signal:AbortSignal.timeout(20000),redirect:'error'
+  });
+  if(!r.ok)throw new Error('GOOGLE_REFRESH_HTTP_'+r.status+' (проверьте срок действия refresh token)');
+  const j=await r.json();
+  if(!j.access_token)throw new Error('GOOGLE_ACCESS_TOKEN_MISSING');
+  return j.access_token;
+}
+async function kedoDriveRequestJson_(endpoint){
+  const origin=new URL(KEDO_ROOT_).origin;
+  const r=await fetch(origin+'/api/v1/hr/documents/management'+endpoint,{
+    headers:{Authorization:'User-Token '+KEDO_TOKEN_,Accept:'application/json'},
+    redirect:'error',signal:AbortSignal.timeout(30000)
+  });
+  if(!r.ok)throw new Error('KEDO_ORDER_HTTP_'+r.status);
+  const data=await r.json();
+  if(!Array.isArray(data.elements))throw new Error('KEDO_ORDER_ELEMENTS_MISSING');
+  return data;
+}
+async function kedoDriveGetPdf_(documentId){
+  const origin=new URL(KEDO_ROOT_).origin;
+  const files=await kedoDriveRequestJson_('/documents/'+encodeURIComponent(documentId)+'/ext/files');
+  const file=files.elements.find(f=>String(f.key||'').endsWith('/print_form.pdf'));
+  if(!file)throw new Error('ORDER_PRINT_FORM_NOT_FOUND');
+  let url;
+  try{url=new URL(String(file.link||''));}catch(_){throw new Error('ORDER_PDF_LINK_MISSING')}
+  const expected='/api/v1/hr/documents/management/documents/'+documentId+'/files';
+  if(url.origin!==origin||url.protocol!=='https:'||url.pathname!==expected||
+     url.username||url.password||url.hash||url.searchParams.size!==1||
+     url.searchParams.getAll('file_key').length!==1||
+     url.searchParams.get('file_key')!==file.key)
+    throw new Error('ORDER_PDF_LINK_UNEXPECTED');
+  const r=await fetch(url,{headers:{Authorization:'User-Token '+KEDO_TOKEN_,Accept:'application/pdf'},
+    redirect:'error',signal:AbortSignal.timeout(35000)});
+  if(!r.ok)throw new Error('KEDO_PRINT_PDF_HTTP_'+r.status);
+  if(Number(r.headers.get('content-length')||0)>8*1024*1024)
+    throw new Error('ORDER_PDF_TOO_LARGE');
+  const bytes=Buffer.from(await r.arrayBuffer());
+  if(bytes.length>8*1024*1024 || bytes.subarray(0,5).toString('latin1')!=='%PDF-')
+    throw new Error('ORDER_PDF_INVALID');
+  return bytes;
+}
+async function kedoDriveUpload_(token,documentId,bytes){
+  if(kedoGasBridgeEnabled_())return kedoGasUpload_(documentId,bytes);
+  // Поиск по имени защищает от дубликатов при сбое между загрузкой и записью БД.
+  const fileName='KEDO_prikaz_'+documentId+'.pdf';
+  const q="name = '"+fileName+"' and '"+KEDO_DRIVE_FOLDER_.replace(/'/g,'')+"' in parents and trashed = false";
+  const listing=await fetch('https://www.googleapis.com/drive/v3/files?'+new URLSearchParams({
+    q,fields:'files(id,name,mimeType),nextPageToken',page_size:'100',spaces:'drive'}),{
+      headers:{Authorization:'Bearer '+token},redirect:'error',signal:AbortSignal.timeout(25000)
+    });
+  if(!listing.ok)throw new Error('GOOGLE_DRIVE_LIST_HTTP_'+listing.status);
+  const existing=await listing.json();
+  const found=(existing.files||[]).find(x=>x.name===fileName&&x.mimeType==='application/pdf');
+  if(found)return found.id;
+  const boundary='kedo_drive_'+require('crypto').randomBytes(12).toString('hex');
+  const metadata=JSON.stringify({name:fileName,mimeType:'application/pdf',parents:[KEDO_DRIVE_FOLDER_]});
+  const body=Buffer.concat([
+    Buffer.from('--'+boundary+'\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'+metadata+'\r\n'),
+    Buffer.from('--'+boundary+'\r\nContent-Type: application/pdf\r\n\r\n'),
+    bytes,Buffer.from('\r\n--'+boundary+'--\r\n')
+  ]);
+  const uploaded=await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink',{
+    method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'multipart/related; boundary='+boundary},
+    body,redirect:'error',signal:AbortSignal.timeout(60000)
+  });
+  if(!uploaded.ok)throw new Error('GOOGLE_DRIVE_UPLOAD_HTTP_'+uploaded.status+
+    ' (при 403/404 проверьте доступ OAuth к выбранной папке)');
+  const json=await uploaded.json();
+  if(!json.id)throw new Error('GOOGLE_DRIVE_FILE_ID_MISSING');
+  return json.id;
+}
+async function kedoDriveSyncSignedOrders_(){
+  if(!kedoDriveConfigured_()||kedoDriveBusy_)return;
+  kedoDriveBusy_=true;
+  try{
+    await pool.query(`CREATE TABLE IF NOT EXISTS hr.kedo_drive_orders (
+      application_id uuid PRIMARY KEY,
+      document_id uuid NOT NULL UNIQUE,
+      file_id text NOT NULL,
+      file_url text NOT NULL,
+      id_ft text NOT NULL,
+      uploaded_at timestamptz NOT NULL DEFAULT now()
+    )`);
+    const targets=await pool.query(`SELECT l.application_id::text AS application_id,l.id_ft
+      FROM hr.kedo_finance_links l
+      JOIN hr.kedo_applications a ON a.application_id=l.application_id
+      LEFT JOIN hr.kedo_drive_orders d ON d.application_id=l.application_id
+      WHERE l.id_ft IS NOT NULL AND a.status='COMPLETED' AND d.application_id IS NULL
+      ORDER BY a.sent_at DESC NULLS LAST LIMIT 100`);
+    if(!targets.rows.length)return;
+    const targetMap=new Map(targets.rows.map(x=>[x.application_id.toLowerCase(),x.id_ft]));
+    let docs=[];
+    for(let offset=0,page=0;page<20;offset+=100,page++){
+      const d=await kedoDriveRequestJson_('/ext/documents?limit=100&offset='+offset);
+      docs.push(...d.elements);
+      if(d.elements.length<100||docs.length>=Number(d.total||Infinity))break;
+    }
+    const selected=new Map();
+    for(const d of docs){
+      const appId=String(d.application_id||'').toLowerCase();
+      const documentId=String(d.id||'');
+      if(!targetMap.has(appId)||!KEDO_DRIVE_UUID_RE_.test(documentId) ||
+         String(d.status||'').toUpperCase()!=='COMPLETED')continue;
+      if(!selected.has(appId))selected.set(appId,[]);
+      selected.get(appId).push(d);
+    }
+    if(!selected.size){console.log('[KEDO DRIVE] Пока нет подписанных приказов для ФТ');return;}
+    let googleToken;
+    for(const [appId,matches] of selected){
+      if(matches.length!==1){console.warn('[KEDO DRIVE] multiple completed orders',appId);continue;}
+      const documentId=matches[0].id;
+      try{
+        if(!kedoGasBridgeEnabled_()&&!googleToken)googleToken=await kedoDriveGoogleToken_();
+        const bytes=await kedoDriveGetPdf_(documentId);
+        const fileId=await kedoDriveUpload_(googleToken,documentId,bytes);
+        const fileUrl='https://drive.google.com/file/d/'+encodeURIComponent(fileId)+'/view';
+        // Ссылку и подтверждение загрузки записываем одним коммитом.
+        const c=await pool.connect();
+        try{
+          await c.query('BEGIN');
+          await c.query(`INSERT INTO hr.kedo_drive_orders(application_id,document_id,file_id,file_url,id_ft)
+            VALUES($1::uuid,$2::uuid,$3,$4,$5) ON CONFLICT(application_id) DO NOTHING`,
+            [appId,documentId,fileId,fileUrl,targetMap.get(appId)]);
+          await c.query(`UPDATE public.ft f SET invoice_pdf=$2
+            WHERE f.id_ft=$1 AND f.source_type='KEDO'`,[targetMap.get(appId),fileUrl]);
+          await c.query('COMMIT');
+          console.log('[KEDO DRIVE] ORDER SAVED',appId,targetMap.get(appId),documentId);
+        }catch(e){await c.query('ROLLBACK').catch(()=>{});throw e}finally{c.release()}
+      }catch(e){console.error('[KEDO DRIVE] ERROR',appId,e.message)}
+    }
+  }finally{kedoDriveBusy_=false}
+}
+
+// =====================================================
+// KEDO DOCUMENT ORDERS -> PDF приказа для существующей FT
+// Отдельно от прежних hr.kedo_applications: новые документы связаны
+// с FT через hr.kedo_order_finance_links(document_id).
+// Только заполняем пустое invoice_pdf. FT/ZFT и реестры не создаём.
+// =====================================================
+let kedoOrderPdfBusy_ = false;
+async function kedoOrderPdfSync_(){
+  if(!KEDO_ORDER_FINANCE_ENABLED_ || kedoOrderPdfBusy_)return;
+  if(!kedoDriveConfigured_()){
+    console.warn('[KEDO ORDER PDF] NOT_CONFIGURED: verify KEDO credentials, GOOGLE_DRIVE_FOLDER_ID and KEDO_GAS_URL/KEDO_GAS_SECRET or Google OAuth');
+    return;
+  }
+  kedoOrderPdfBusy_ = true;
+  try{
+    // Только документы, по которым финансовая обработка уже создала FT.
+    // Ссылку пользователя никогда не перезаписываем.
+    const targets=await pool.query(`
+      SELECT l.document_id::text AS document_id, l.id_ft
+      FROM hr.kedo_order_finance_links l
+      JOIN public.ft f ON f.id_ft=l.id_ft
+      WHERE f.source_type='KEDO_ORDER'
+        AND (f.invoice_pdf IS NULL OR btrim(f.invoice_pdf)='')
+      ORDER BY l.created_at ASC
+      LIMIT 50`);
+    if(!targets.rows.length)return;
+    let googleToken=kedoGasBridgeEnabled_()?null:await kedoDriveGoogleToken_();
+    for(const row of targets.rows){
+      try{
+        if(!KEDO_DRIVE_UUID_RE_.test(row.document_id)){
+          console.warn('[KEDO ORDER PDF] INVALID_DOCUMENT_ID',row.document_id);
+          continue;
+        }
+        const bytes=await kedoDriveGetPdf_(row.document_id);
+        if(!kedoGasBridgeEnabled_()&&!googleToken)googleToken=await kedoDriveGoogleToken_();
+        // Название файла зависит от ID КЭДО: повторная проверка не создаёт дубли в Drive.
+        const fileId=await kedoDriveUpload_(googleToken,row.document_id,bytes);
+        const fileUrl='https://drive.google.com/file/d/'+encodeURIComponent(fileId)+'/view';
+        const updated=await pool.query(`
+          UPDATE public.ft f SET invoice_pdf=$3
+          WHERE f.id_ft=$1 AND f.source_type='KEDO_ORDER'
+            AND (f.invoice_pdf IS NULL OR btrim(f.invoice_pdf)='')
+            AND EXISTS (
+              SELECT 1 FROM hr.kedo_order_finance_links l
+              WHERE l.id_ft=f.id_ft AND l.document_id=$2::uuid
+            )
+          RETURNING f.id_ft`,[row.id_ft,row.document_id,fileUrl]);
+        if(updated.rowCount)console.log('[KEDO ORDER PDF] ATTACHED',row.document_id,row.id_ft);
+      }catch(e){
+        // Не создаём пустой PDF и не подставляем нерабочую ссылку.
+        console.error('[KEDO ORDER PDF] ERROR',row.document_id,row.id_ft,String(e.message||e));
+      }
+    }
+  }catch(e){console.error('[KEDO ORDER PDF] SYNC_ERROR',String(e.message||e));}
+  finally{kedoOrderPdfBusy_=false;}
+}
+// Финансовая синхронизация KEDO orders работает самостоятельно; старый
+// таймер kedoSync_ отключён, поэтому PDF приказов тоже нужен свой таймер.
+if(KEDO_ORDER_FINANCE_ENABLED_){
+  setTimeout(()=>void kedoOrderPdfSync_(),45000).unref?.();
+  setInterval(()=>void kedoOrderPdfSync_(),5*60000).unref?.();
+}
+
 // =====================================================
 // КОНЕЦ KEDO
 // =====================================================
+// КОНЕЦ KEDO
+// =====================================================
+
+
+// =====================================================
+// KEDO -> просмотр завершённых заявлений для страницы HR.
+// Источник: hr.kedo_applications. Никаких изменений исходных данных.
+// Защита: внутренний HR_API_KEY, как и в остальных HR API.
+// =====================================================
+app.get('/hr/kedo-applications/summary', hrApiGuard_, async(req,res)=>{
+  try {
+    const login=String(req.query.login||'').trim().toLowerCase();
+    if(!/^[a-z0-9_.-]{2,90}$/.test(login))
+      return res.status(400).json({success:false,error:'LOGIN_REQUIRED'});
+    const user=await pool.query(`SELECT role_hr,role_ft FROM public.users
+      WHERE lower(trim(login))=$1 AND is_active=true LIMIT 1`,[login]);
+    if(!user.rowCount)return res.status(403).json({success:false,error:'HR_ACCESS_DENIED'});
+    // Права конкретного пользователя должны проверяться на уровне сессии при уходе от GAS.
+    const q=await pool.query(`SELECT a.application_id::text AS id, a.type_title, a.status,
+      a.sent_at,a.start_date,a.end_date,a.employee_full_name,a.department_title,
+      a.organization_title,a.application_values,a.raw_data,a.print_form_link,a.doodocs_hr_link,
+      f.id_ft AS finance_id_ft, f.zvk_row_id AS finance_zvk_row_id,
+      COALESCE(p.is_paid,'Нет') AS finance_paid, p.pay_time AS finance_pay_time
+      FROM hr.kedo_applications a
+      LEFT JOIN hr.kedo_finance_links f ON f.application_id=a.application_id
+      LEFT JOIN public.zvk_pay p ON p.zvk_row_id=f.zvk_row_id
+      WHERE a.status='COMPLETED'
+      ORDER BY a.sent_at DESC NULLS LAST, a.application_id DESC LIMIT 2000`);
+    const rows=q.rows.map(r=>({
+      id:r.id,status:r.status,employee:r.employee_full_name,
+      organization:r.organization_title,department:r.department_title,
+      sent_at:r.sent_at,start_date:r.start_date,end_date:r.end_date,
+      values:r.application_values||{},
+      // Поля недоступны в отдельном столбце, но могут находиться в оригинальном ответе.
+      application_link:r.doodocs_hr_link || r.raw_data?.link || null,
+      has_print_form:Boolean(r.print_form_link),
+      finance_id_ft:r.finance_id_ft||null,
+      finance_paid:r.finance_paid==='Да'?'Да':'Нет',
+      finance_pay_time:r.finance_pay_time||null
+    }));
+    res.set('Cache-Control','no-store');
+    res.json({success:true,rows});
+  }catch(e){console.error('[KEDO HR VIEW]',e.message);res.status(500).json({success:false,error:'KEDO_HR_VIEW_FAILED'});}
+});
+
+// =====================================================
+// KEDO: скачать ОРИГИНАЛЬНУЮ печатную форму заявления PDF.
+// Через GAS, с внутренним HR_API_KEY; KEDO_USER_TOKEN остаётся на Render.
+// =====================================================
+
+// KEDO: PDF печатной формы ПРИКАЗА (отдельно от PDF заявления).
+// API /api/v1/hr/documents/management; доступ через GAS HR_API_KEY.
+app.get('/hr/kedo-orders/print-pdf', hrApiGuard_, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const login=String(req.query.login||'').trim().toLowerCase();
+    const applicationId=String(req.query.id||'').trim().toLowerCase();
+    if(!/^[a-z0-9_.-]{2,90}$/.test(login)||
+       !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(applicationId))
+      return res.status(400).json({success:false,error:'INVALID_LOGIN_OR_ID'});
+    const user=await pool.query(`SELECT 1 FROM public.users
+      WHERE lower(trim(login))=$1 AND is_active=true LIMIT 1`,[login]);
+    if(!user.rowCount)return res.status(403).json({success:false,error:'HR_ACCESS_DENIED'});
+    const aq=await pool.query(`SELECT employee_full_name,organization_title,application_values,start_date,end_date,status
+      FROM hr.kedo_applications WHERE application_id=$1::uuid LIMIT 1`,[applicationId]);
+    if(!aq.rowCount)return res.status(404).json({success:false,error:'APPLICATION_NOT_FOUND'});
+    const appRow=aq.rows[0];
+    if(appRow.status!=='COMPLETED')return res.status(409).json({success:false,error:'APPLICATION_NOT_COMPLETED'});
+    if(!KEDO_ROOT_||!KEDO_TOKEN_)return res.status(503).json({success:false,error:'KEDO_NOT_CONFIGURED'});
+    const origin=new URL(KEDO_ROOT_).origin;
+    const root=origin+'/api/v1/hr/documents/management';
+    const auth={'Authorization':'User-Token '+KEDO_TOKEN_};
+    const fetchJson=async pathname => {
+      const r=await fetch(root+pathname,{headers:{...auth,Accept:'application/json'},
+        redirect:'error',signal:AbortSignal.timeout(25000)});
+      if(!r.ok)throw new Error('KEDO_DOCUMENTS_HTTP_'+r.status);
+      const j=await r.json();
+      if(!j||!Array.isArray(j.elements))throw new Error('KEDO_DOCUMENTS_INVALID_RESPONSE');
+      return j;
+    };
+    // KEDO: связь приказа с заявлением — только по application_id.
+    // ФИО/даты не используются во избежание загрузки чужого документа.
+    const fetchDetail=async documentId => {
+      const r=await fetch(root+'/documents/'+encodeURIComponent(documentId),{
+        headers:{...auth,Accept:'application/json'},redirect:'error',signal:AbortSignal.timeout(25000)});
+      if(!r.ok)throw new Error('KEDO_DOCUMENT_DETAIL_HTTP_'+r.status);
+      const j=await r.json();
+      return j.data||j.document||j;
+    };
+    let docs=[];
+    const limit=100,maxPages=20;
+    for(let offset=0,page=0;page<maxPages;offset+=limit,page++){
+      // Запрашиваем все статусы, потому что API может возвращать другие статусы,
+      // а фильтр application_id ещё не развёрнут у поставщика.
+      const resp=await fetchJson('/ext/documents?limit='+limit+'&offset='+offset);
+      docs.push(...resp.elements);
+      if(resp.elements.length<limit||docs.length>=Number(resp.total||Infinity))break;
+    }
+    let matches=docs.filter(d=>
+      String(d.application_id||'').toLowerCase()===applicationId &&
+      String(d.status||'').toUpperCase()==='COMPLETED');
+    // Резерв: старые приказы могут содержать связь только в linked_documents
+    // карточки, а не в списке документов.
+    if(!matches.length){
+      for(const doc of docs.filter(d=>String(d.status||'').toUpperCase()==='COMPLETED'&&!d.application_id)){
+        const v=await fetchDetail(String(doc.id));
+        const linked=v.linked_documents||v.data?.linked_documents||[];
+        if(Array.isArray(linked)&&linked.some(l=>
+          String(l.entity_type||'').toLowerCase()==='application' &&
+          String(l.entity_id||'').toLowerCase()===applicationId))matches.push(doc);
+      }
+    }
+    if(matches.length!==1){
+      const pending=docs.some(d=>String(d.application_id||'').toLowerCase()===applicationId &&
+        String(d.status||'').toUpperCase()!=='COMPLETED');
+      return res.status(matches.length?409:404).json({success:false,
+        error:matches.length?'MULTIPLE_SIGNED_ORDERS':pending?'ORDER_NOT_SIGNED':'SIGNED_ORDER_NOT_FOUND',
+        message:matches.length?'К заявлению привязано несколько подписанных приказов':
+          pending?'Приказ существует, но пока не подписан':'Подписанный приказ к заявлению не найден'});
+    }
+    const documentId=String(matches[0].id||'');
+    if(!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(documentId))
+      return res.status(502).json({success:false,error:'INVALID_KEDO_DOCUMENT_ID'});
+    const files=await fetchJson('/documents/'+encodeURIComponent(documentId)+'/ext/files');
+    const file=files.elements.find(f=>String(f.key||'').endsWith('/print_form.pdf'));
+    if(!file)return res.status(404).json({success:false,error:'ORDER_PRINT_FORM_NOT_FOUND'});
+    const fileKey=String(file.key||'');
+    const expectedPath='/api/v1/hr/documents/management/documents/'+documentId+'/files';
+    const url=origin+expectedPath+'?file_key='+encodeURIComponent(fileKey);
+    // Формируем URL сами: токен никогда не отправляется по произвольному link.
+    const pdfRes=await fetch(url,{headers:{...auth,Accept:'application/pdf'},
+      redirect:'error',signal:AbortSignal.timeout(35000)});
+    if(!pdfRes.ok)return res.status(502).json({success:false,error:'ORDER_PDF_HTTP_'+pdfRes.status});
+    const declared=Number(pdfRes.headers.get('content-length')||0);
+    if(declared>8*1024*1024)return res.status(413).json({success:false,error:'ORDER_PDF_TOO_LARGE'});
+    const bytes=Buffer.from(await pdfRes.arrayBuffer());
+    if(bytes.length>8*1024*1024)return res.status(413).json({success:false,error:'ORDER_PDF_TOO_LARGE'});
+    if(bytes.subarray(0,5).toString('latin1')!=='%PDF-')
+      return res.status(502).json({success:false,error:'KEDO_ORDER_NOT_PDF'});
+    res.json({success:true,filename:'Dudocs_prikaz_'+documentId+'.pdf',
+      document_id:documentId,base64:bytes.toString('base64')});
+  }catch(e){console.error('[KEDO ORDER PDF]',e.message);
+    res.status(502).json({success:false,error:'KEDO_ORDER_PDF_ERROR',message:e.message});}
+});
+
+app.get('/hr/kedo-applications/print-pdf', hrApiGuard_, async(req,res)=>{
+  res.set('Cache-Control','no-store');
+  try {
+    const login=String(req.query.login||'').trim().toLowerCase();
+    const id=String(req.query.id||'').trim().toLowerCase();
+    if(!/^[a-z0-9_.-]{2,90}$/.test(login) || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id))
+      return res.status(400).json({success:false,error:'INVALID_LOGIN_OR_ID'});
+    const user=await pool.query(`SELECT 1 FROM public.users
+      WHERE lower(trim(login))=$1 AND is_active=true LIMIT 1`,[login]);
+    if(!user.rowCount)return res.status(403).json({success:false,error:'HR_ACCESS_DENIED'});
+    const q=await pool.query(`SELECT application_id,status,print_form_key,print_form_link,files_metadata
+      FROM hr.kedo_applications WHERE application_id=$1::uuid LIMIT 1`,[id]);
+    if(!q.rowCount)return res.status(404).json({success:false,error:'APPLICATION_NOT_FOUND'});
+    if(q.rows[0].status!=='COMPLETED')return res.status(409).json({success:false,error:'APPLICATION_NOT_COMPLETED'});
+    if(!KEDO_ROOT_ || !KEDO_TOKEN_)return res.status(503).json({success:false,error:'KEDO_NOT_CONFIGURED'});
+
+    const base='/api/v1/hr/applications/management/applications/'+id;
+    const authHeaders={Authorization:'User-Token '+KEDO_TOKEN_};
+    const origin=new URL(KEDO_ROOT_).origin;
+    // Никогда не запрашиваем произвольные ссылки из БД / Dudocs с серверным токеном.
+    function safeFileUrl(link){
+      if(typeof link!=='string'||!link.trim()||link.length>4096)return null;
+      try {
+        const u=new URL(link);
+        if(u.protocol!=='https:' || u.origin!==origin || u.username || u.password || u.hash)return null;
+        if(u.pathname!==base+'/files')return null;
+        const fileKey=u.searchParams.get('file_key');
+        if(!fileKey || !fileKey.trim() || u.searchParams.getAll('file_key').length!==1)return null;
+        if(!fileKey.toLowerCase().endsWith('.pdf') || fileKey.length>1024)return null;
+        if(u.searchParams.size!==1)return null;
+        return u.toString();
+      } catch(_){return null}
+    }
+    function entry(f){
+      if(!f||typeof f!=='object')return null;
+      const key=typeof f.key==='string'?f.key.trim():'';
+      const link=typeof f.link==='string'?f.link.trim():'';
+      const filename=String(f.name||'');
+      const kind=key.endsWith('/print_form.pdf')?'print':
+        (key===id+'.pdf'?'original':(/КЭД|ddcard/i.test(filename+' '+key)?'card':'other'));
+      let url=safeFileUrl(link);
+      if(!url && key && key.length<=1024 && key.toLowerCase().endsWith('.pdf'))
+        url=origin+base+'/files?file_key='+encodeURIComponent(key);
+      if(!url)return null;
+      const rank=kind==='print'?0:kind==='original'?1:kind==='other'?2:3;
+      return {url,key,filename,kind,rank};
+    }
+    const db=q.rows[0];
+    let files=[];
+    try {
+      const resp=await fetch(origin+base+'/ext/files',{
+        headers:{...authHeaders,Accept:'application/json'},redirect:'error',signal:AbortSignal.timeout(25000)
+      });
+      if(resp.ok){
+        const json=await resp.json();
+        files=Array.isArray(json.elements)?json.elements:[];
+      }else console.warn('[KEDO PDF] file list HTTP',resp.status,'application',id);
+    }catch(e){console.warn('[KEDO PDF] file list unavailable',id,e.message)}
+    const stored=Array.isArray(db.files_metadata)?db.files_metadata:[];
+    const candidates=[...files,...stored,{key:db.print_form_key,link:db.print_form_link,name:'print_form.pdf'}]
+      .map(entry).filter(Boolean).sort((a,b)=>a.rank-b.rank);
+    const unique=candidates.filter((c,i,arr)=>arr.findIndex(x=>x.url===c.url)===i);
+    console.log('[KEDO PDF LINK]',id,'listed',files.length,'stored',stored.length,
+      'candidates',unique.map(c=>({kind:c.kind,hasKey:Boolean(c.key),hasLink:true})));
+    if(!unique.length)return res.status(404).json({success:false,error:'APPLICATION_PDF_NOT_AVAILABLE',
+      message:'Dudocs не вернул ссылку на PDF с допустимым адресом'});
+
+    let lastError='';
+    for(const chosen of unique){
+      try {
+        const response=await fetch(chosen.url,{
+          headers:{...authHeaders,Accept:'application/pdf'},redirect:'error',signal:AbortSignal.timeout(30000)
+        });
+        if(!response.ok){
+          lastError='HTTP '+response.status;
+          console.warn('[KEDO PDF LINK] download HTTP',response.status,'application',id,'kind',chosen.kind);
+          continue;
+        }
+        const declared=Number(response.headers.get('content-length')||0);
+        if(declared>8*1024*1024)return res.status(413).json({success:false,error:'PDF_TOO_LARGE_FOR_GAS'});
+        const bytes=Buffer.from(await response.arrayBuffer());
+        if(bytes.length>8*1024*1024)return res.status(413).json({success:false,error:'PDF_TOO_LARGE_FOR_GAS'});
+        if(bytes.subarray(0,5).toString('latin1')!=='%PDF-'){
+          lastError='NOT_PDF';
+          console.warn('[KEDO PDF LINK] non-PDF response',id,'kind',chosen.kind);
+          continue;
+        }
+        console.log('[KEDO PDF LINK] downloaded',id,chosen.kind,bytes.length);
+        return res.json({success:true,filename:'Dudocs_zayavlenie_'+id+'.pdf',
+          file_kind:chosen.kind,base64:bytes.toString('base64')});
+      }catch(e){
+        lastError='FETCH_FAILED';
+        console.warn('[KEDO PDF LINK] fetch failed',id,chosen.kind,e.message);
+      }
+    }
+    return res.status(502).json({success:false,error:'KEDO_PDF_DOWNLOAD_FAILED',detail:lastError});
+  }catch(e){
+    console.error('[KEDO PDF]',e.message);
+    return res.status(502).json({success:false,error:'KEDO_PDF_FAILED',message:e.message});
+  }
+});
+
+
+// ============================================================
+// TELEGRAM SERVICE NS: личные сообщения, Chat ID в PostgreSQL.
+// Бот НЕ связывает пользователя с логином автоматически по /start.
+// Не передавайте Telegram токен в Google Apps Script или браузер.
+// ============================================================
+const TELEGRAM_TOKEN_NS_ = String(process.env.TELEGRAM_BOT_TOKEN || '').trim();
+const TELEGRAM_PUBLIC_URL_NS_ = String(process.env.TELEGRAM_WEBHOOK_BASE_URL || process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
+const TELEGRAM_SECRET_NS_ = TELEGRAM_TOKEN_NS_
+  ? crypto.createHash('sha256').update('SNS-telegram-webhook-v1:' + TELEGRAM_TOKEN_NS_).digest('hex')
+  : '';
+const TELEGRAM_HOOK_PATH_NS_ = '/api/telegram/sns-updates';
+
+async function telegramNsQuery_(method, body) {
+  if (!TELEGRAM_TOKEN_NS_) throw new Error('TELEGRAM_BOT_TOKEN_NOT_CONFIGURED');
+  const resp = await fetch('https://api.telegram.org/bot' + TELEGRAM_TOKEN_NS_ + '/' + method, {
+    method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(body), signal:AbortSignal.timeout(15000)
+  });
+  const data = await resp.json().catch(()=>null);
+  if (!resp.ok || !data?.ok) throw new Error('TELEGRAM_' + method + '_FAILED_HTTP_' + resp.status + (data?.description ? ':' + String(data.description).slice(0,120) : ''));
+  return data.result;
+}
+async function telegramNsSend_(chatId, message) {
+  if(!/^\d{1,20}$/.test(String(chatId))) throw new Error('INVALID_TELEGRAM_CHAT_ID');
+  return telegramNsQuery_('sendMessage',{chat_id:String(chatId),text:String(message).slice(0,3900),disable_web_page_preview:true});
+}
+async function telegramNsSendToLogin_(login, message) {
+  const rows=await pool.query('SELECT chat_id::text AS chat_id FROM public.telegram_users WHERE login=$1', [String(login).trim().toLowerCase()]);
+  if(!rows.rowCount) return {sent:false,reason:'TELEGRAM_CHAT_NOT_LINKED'};
+  await telegramNsSend_(rows.rows[0].chat_id,message);
+  return {sent:true};
+}
+// ============================================================
+// HR: предупреждение, если свободный остаток пула командировок
+// опустился НИЖЕ 300 000 ₸. Одно сообщение за период низкого
+// остатка; повтор после восстановления до >=300 000 ₸.
+// Каждый активный дочерний пул учитывается отдельно.
+// ============================================================
+const HR_TRIP_LOW_BALANCE_LIMIT_ = 300000;
+let hrTripLowBalanceBusy_ = false;
+async function hrTripLowBalanceCheck_() {
+  if (hrTripLowBalanceBusy_ || !TELEGRAM_TOKEN_NS_) return;
+  hrTripLowBalanceBusy_ = true;
+  try {
+    await pool.query(`CREATE TABLE IF NOT EXISTS hr.trip_pool_low_balance_alerts (
+      funding_pool_id bigint PRIMARY KEY,
+      is_low boolean NOT NULL DEFAULT false,
+      last_sent_at timestamptz,
+      last_checked_at timestamptz NOT NULL DEFAULT now(),
+      last_free numeric(18,2),
+      attempts integer NOT NULL DEFAULT 0,
+      last_error text
+    )`);
+    const pools = await pool.query(`
+      SELECT p.id,p.legal_entity,p.source_name,p.object_name,
+        (p.amount - COALESCE((SELECT SUM(a.amount)
+          FROM public.zvk_funding_pool_allocations a
+          WHERE a.funding_pool_id = p.id),0)) AS free
+      FROM public.draft_funding_pool p
+      WHERE p.is_active = true AND p.parent_pool_id IS NOT NULL
+        AND lower(btrim(p.object_name)) = lower('Командировка')
+        AND lower(btrim(p.money_type)) = lower('Тек')
+      ORDER BY p.id`);
+    for (const p of pools.rows) {
+      const free = Number(p.free);
+      if (!Number.isFinite(free)) continue;
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query(`INSERT INTO hr.trip_pool_low_balance_alerts(funding_pool_id)
+          VALUES($1) ON CONFLICT(funding_pool_id) DO NOTHING`,[p.id]);
+        const old = await client.query(`SELECT is_low FROM hr.trip_pool_low_balance_alerts
+          WHERE funding_pool_id=$1 FOR UPDATE`,[p.id]);
+        if (free >= HR_TRIP_LOW_BALANCE_LIMIT_) {
+          // Восстановление: новая тревога разрешена при следующем снижении.
+          await client.query(`UPDATE hr.trip_pool_low_balance_alerts
+            SET is_low=false,last_checked_at=now(),last_free=$2,last_error=NULL
+            WHERE funding_pool_id=$1`,[p.id,free]);
+        } else if (!old.rows[0]?.is_low) {
+          const money=x=>Number(x).toLocaleString('ru-RU',{
+            minimumFractionDigits:2,maximumFractionDigits:2})+' ₸';
+          const msg='⚠️ Деньги на командировки заканчиваются\n'
+            +'Организация: '+String(p.legal_entity||'—')+'\n'
+            +'Источник: '+String(p.source_name||'—')+'\n'
+            +'Пул: #'+p.id+' (Командировка / Тек)\n'
+            +'Свободный остаток: '+money(free)+'\n'
+            +'Порог предупреждения: '+money(HR_TRIP_LOW_BALANCE_LIMIT_)+'\n'
+            +'Рекомендуется пополнить пул.';
+          const result=await telegramNsSendToLogin_('h_r',msg);
+          await client.query(`UPDATE hr.trip_pool_low_balance_alerts
+            SET is_low=$2,last_sent_at=CASE WHEN $2 THEN now() ELSE last_sent_at END,
+                last_checked_at=now(),last_free=$3,attempts=attempts+1,last_error=$4
+            WHERE funding_pool_id=$1`,
+            [p.id,!!result?.sent,free,result?.sent?null:(result?.reason||'NOT_SENT')]);
+        } else {
+          await client.query(`UPDATE hr.trip_pool_low_balance_alerts
+            SET last_checked_at=now(),last_free=$2 WHERE funding_pool_id=$1`,[p.id,free]);
+        }
+        await client.query('COMMIT');
+      } catch (e) {
+        await client.query('ROLLBACK').catch(()=>{});
+        console.error('[HR FIN] Low balance notification pool',p.id,e.message);
+      } finally { client.release(); }
+    }
+  } catch (e) { console.error('[HR FIN] Low balance check:',e.message); }
+  finally { hrTripLowBalanceBusy_ = false; }
+}
+setTimeout(()=>void hrTripLowBalanceCheck_(),12000);
+setInterval(()=>void hrTripLowBalanceCheck_(),60000).unref?.();
+
+// Вызов для будущей логики проверки денег: сумма дефицита рассчитывается
+// из действительного остатка, а не из отправленного пользователем текста.
+async function telegramNsTripShortfall_(employee,required,available){
+  const need=Number(required),free=Number(available);
+  if(!Number.isFinite(need)||!Number.isFinite(free)||need<=free) return {sent:false,reason:'NO_SHORTFALL'};
+  const money=x=>x.toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2})+' ₸';
+  const msg='⚠️ Недостаточно денег на командировку\n'
+    +'Сотрудник: '+String(employee||'—').slice(0,160)+'\n'
+    +'Объект: Командировка\nТип: Тек\n'
+    +'Требуется: '+money(need)+'\nДоступно: '+money(free)+'\n'
+    +'Не хватает: '+money(need-free);
+  return telegramNsSendToLogin_('h_r',msg);
+}
+
+app.post(TELEGRAM_HOOK_PATH_NS_,async(req,res)=>{
+  if(!TELEGRAM_SECRET_NS_ || req.get('X-Telegram-Bot-Api-Secret-Token')!==TELEGRAM_SECRET_NS_)
+    return res.status(403).json({ok:false});
+  // Сначала отвечаем Telegram, затем обрабатываем сообщение.
+  res.json({ok:true});
+  try {
+    if(await receiptBotUpdate_(req.body))return;
+    const message=req.body?.message;
+    if(!message?.chat?.id || message.chat.type!=='private')return;
+    const txt=String(message.text||'').trim();
+    if(!/^\/(start|id)(?:@\w+)?(?:\s|$)/i.test(txt))return;
+    await telegramNsSend_(message.chat.id,
+      'Service NS Finance ✅\nВаш Chat ID: '+String(message.chat.id)+'\n'
+      +'Передайте этот номер администратору Service NS для привязки к рабочему логину.\n'
+      +'Никому не передавайте токен BotFather.');
+  }catch(e){console.error('[TELEGRAM SNS] update failed:',e.message)}
+});
+
+// Тест отправки конкретному сотруднику. Защищено X-HR-API-KEY.
+app.post('/hr/telegram/test',hrApiGuard_,async(req,res)=>{
+  try{
+    const login=String(req.body?.login||'h_r').trim().toLowerCase();
+    if(login!=='h_r')return res.status(400).json({success:false,error:'ONLY_H_R_FOR_TEST'});
+    const result=await telegramNsSendToLogin_(login,'✅ Service NS Finance: тестовое уведомление. Подключение Telegram работает.');
+    res.status(result.sent?200:404).json({success:result.sent,...result});
+  }catch(e){console.error('[TELEGRAM SNS] test failed:',e.message);res.status(502).json({success:false,error:'TELEGRAM_SEND_FAILED'});}
+});
+
+// ============================================================
+// HR: надёжные Telegram-уведомления по событиям в PostgreSQL.
+// Переход 'signed' означает только ВНУТРЕННЕЕ подтверждение, НЕ ЭЦП.
+// Триггер не подписывает приказы и не меняет финансы.
+// ============================================================
+let hrTelegramDispatchBusy_ = false;
+async function hrTelegramInit_(){
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS hr.trip_telegram_outbox (
+      id bigserial PRIMARY KEY,
+      trip_id bigint NOT NULL REFERENCES hr.trip_requests(id) ON DELETE CASCADE,
+      event_kind text NOT NULL CHECK (event_kind IN ('created','director_signed')),
+      recipient_login text NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      sent_at timestamptz,
+      attempts integer NOT NULL DEFAULT 0,
+      last_error text,
+      UNIQUE(trip_id,event_kind)
+    )`);
+  // После INSERT submitted ставим письмо директору в очередь.
+  // После ФАКТИЧЕСКОГО изменения на signed директором — кадровику.
+  await pool.query(`
+    CREATE OR REPLACE FUNCTION hr.trip_telegram_enqueue_event()
+    RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF TG_OP = 'INSERT' THEN
+        IF NEW.status = 'submitted' THEN
+          INSERT INTO hr.trip_telegram_outbox (trip_id,event_kind,recipient_login)
+          VALUES (NEW.id,'created','k_ermek')
+          ON CONFLICT (trip_id,event_kind) DO NOTHING;
+        END IF;
+      ELSIF TG_OP = 'UPDATE' THEN
+        IF NEW.status = 'signed'
+           AND OLD.status IS DISTINCT FROM NEW.status
+           AND lower(btrim(COALESCE(NEW.director_login,''))) = 'k_ermek' THEN
+          INSERT INTO hr.trip_telegram_outbox (trip_id,event_kind,recipient_login)
+          VALUES (NEW.id,'director_signed','h_r')
+          ON CONFLICT (trip_id,event_kind) DO NOTHING;
+        END IF;
+      END IF;
+      RETURN NEW;
+    END; $$`);
+  await pool.query(`DROP TRIGGER IF EXISTS trip_telegram_events ON hr.trip_requests`);
+  await pool.query(`CREATE TRIGGER trip_telegram_events
+    AFTER INSERT OR UPDATE OF status,director_login ON hr.trip_requests
+    FOR EACH ROW EXECUTE FUNCTION hr.trip_telegram_enqueue_event()`);
+  console.log('[HR TG] Outbox ready');
+}
+function hrTelegramText_(r, kind){
+  const ruMoney = value => Number(value||0).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2}) + ' ₸';
+  const fmt = value => { const s=value instanceof Date ? value.toISOString().slice(0,10) : String(value||'').slice(0,10);return /^\d{4}-\d{2}-\d{2}$/.test(s)?s.slice(8)+'.'+s.slice(5,7)+'.'+s.slice(0,4):s; };
+  const num = String(r.request_no||r.id);
+  const lines = kind==='created'
+    ? ['📋 Новая заявка на командировку','На ваше подписание поступил приказ о командировке.']
+    : ['✅ Приказ о командировке подписан','Ермек Ергазиевич подтвердил приказ в Service NS (без ЭЦП).'];
+  lines.push('', 'Заявка: КМ-'+num,
+    'Сотрудник: '+String(r.employee_name||'—'),
+    'Организация: '+String(r.legal_entity||'—'),
+    'Маршрут: '+String(r.travel_route||r.destination_city||'—'),
+    'Период: '+fmt(r.date_from)+' — '+fmt(r.date_to),
+    'Сумма: '+ruMoney(r.total_amount), '');
+  lines.push(kind==='created'?'Статус: Ожидает подписи директора':'Кадровику: проверить номер и дату приказа, затем подтвердить оформление.');
+  return lines.join('\n');
+}
+async function hrTelegramDispatch_(){
+  if(hrTelegramDispatchBusy_ || !TELEGRAM_TOKEN_NS_) return;
+  hrTelegramDispatchBusy_=true;
+  try{
+    const pending=await pool.query(`SELECT o.id,o.event_kind,o.recipient_login,
+        r.id AS trip_id,r.request_no,r.employee_name,r.legal_entity,
+        r.travel_route,r.destination_city,r.date_from,r.date_to,r.total_amount
+      FROM hr.trip_telegram_outbox o JOIN hr.trip_requests r ON r.id=o.trip_id
+      WHERE o.sent_at IS NULL AND o.attempts < 30
+        AND (o.attempts=0 OR o.created_at < now()-interval '2 minutes')
+      ORDER BY o.id LIMIT 20`);
+    for(const r of pending.rows){
+      // Advisory lock prevents two Render instances sending same message simultaneously.
+      const client=await pool.connect();
+      try{
+        await client.query('BEGIN');
+        const locked=await client.query(`SELECT id FROM hr.trip_telegram_outbox
+          WHERE id=$1 AND sent_at IS NULL FOR UPDATE SKIP LOCKED`,[r.id]);
+        if(!locked.rowCount){await client.query('ROLLBACK');continue;}
+        const result=await telegramNsSendToLogin_(r.recipient_login,hrTelegramText_(r,r.event_kind));
+        if(result.sent){
+          await client.query(`UPDATE hr.trip_telegram_outbox SET sent_at=now(),attempts=attempts+1,last_error=NULL WHERE id=$1`,[r.id]);
+          console.log('[HR TG] Sent',r.event_kind,'trip',r.trip_id,'to',r.recipient_login);
+        }else{
+          await client.query(`UPDATE hr.trip_telegram_outbox SET attempts=attempts+1,last_error=$2 WHERE id=$1`,[r.id,result.reason||'NOT_SENT']);
+          console.warn('[HR TG] Not sent',r.event_kind,r.trip_id,result.reason);
+        }
+        await client.query('COMMIT');
+      }catch(err){
+        try{await client.query('ROLLBACK')}catch(_){}
+        await pool.query(`UPDATE hr.trip_telegram_outbox SET attempts=attempts+1,last_error=$2 WHERE id=$1`,[r.id,String(err.message||err).slice(0,250)]).catch(()=>{});
+        console.error('[HR TG] Send failed:',String(err.message||err).slice(0,200));
+      }finally{client.release()}
+    }
+  }catch(e){console.error('[HR TG] Dispatcher:',e.message)}
+  finally{hrTelegramDispatchBusy_=false}
+}
+setTimeout(()=>{void hrTelegramInit_().then(()=>hrTelegramDispatch_()).catch(e=>console.error('[HR TG] Init:',e.message))},5000);
+setInterval(()=>{void hrTelegramDispatch_()},60000).unref?.();
+
+async function telegramNsInit_(){
+  try{
+    await pool.query(`CREATE TABLE IF NOT EXISTS public.telegram_users (
+      login text PRIMARY KEY,
+      chat_id bigint NOT NULL UNIQUE,
+      created_at timestamptz NOT NULL DEFAULT now()
+    )`);
+    if(!TELEGRAM_TOKEN_NS_){console.log('[TELEGRAM SNS] Bot token not configured');return;}
+    if(!TELEGRAM_PUBLIC_URL_NS_ || !/^https:\/\//i.test(TELEGRAM_PUBLIC_URL_NS_)){
+      console.warn('[TELEGRAM SNS] Set TELEGRAM_WEBHOOK_BASE_URL to https://service-ns-api.onrender.com');return;
+    }
+    const url=new URL(TELEGRAM_PUBLIC_URL_NS_);
+    if(url.username||url.password||url.search||url.hash)throw new Error('INVALID_TELEGRAM_WEBHOOK_BASE_URL');
+    await telegramNsQuery_('setWebhook',{
+      url:url.origin+TELEGRAM_HOOK_PATH_NS_,
+      secret_token:TELEGRAM_SECRET_NS_,
+      allowed_updates:['message','callback_query'],drop_pending_updates:false
+    });
+    console.log('[TELEGRAM SNS] Webhook ready:',url.origin+TELEGRAM_HOOK_PATH_NS_);
+  }catch(e){console.error('[TELEGRAM SNS] Init failed:',e.message)}
+}
+// Не удалять таблицы при запуске: старый код HR и финансов может на них ссылаться.
+setTimeout(()=>{void telegramNsInit_()},3000);
+
+// Приемка ТМЦ: таблицы создаются вручную в PostgreSQL.
+function receiptError(message, status=400) { const e=new Error(message); e.status=status; throw e; }
+function receiptQty(v, positive=false) { const s=String(v??'').trim().replace(',','.'); if(!/^\d{1,12}(\.\d{1,6})?$/.test(s) || (positive && Number(s)<=0)) receiptError('Некорректное количество'); return s; }
+function receiptRoute(fn, write=false) { return async (req,res)=> { let db; try { db=await pool.connect(); const u=await getAuthenticatedFtUser(req,db); if(!u) receiptError('Войдите заново в приложение',401); const login=u.login.trim().toLowerCase(); if(write){await db.query('BEGIN'); await db.query('SELECT pg_advisory_xact_lock(872601)');} const data=await fn(req,db,login); if(write) await db.query('COMMIT');
+ const event=data.receiptNotification; delete data.receiptNotification;
+ if(event){db.release();db=null;data.telegram=await receiptNotify_(event);}
+ res.json({success:true,...data}); } catch(e){if(db&&write) await db.query('ROLLBACK').catch(()=>{}); console.error('RECEIPT',e.message); res.status(e.status||500).json({success:false,error:e.status?e.message:'Ошибка базы приемки ТМЦ'});} finally{if(db)db.release();} }; }
+// Telegram отправляется только после COMMIT; сбой Telegram не отменяет акт.
+async function receiptNotify_(event){
+ try {
+  const q=await pool.query(`SELECT a.idakt,a.created_by,a.recipient_login,a.status,a.accepted_at,
+   coalesce(nullif(trim(concat_ws(' ',u.last_name,u.first_name,u.middle_name)),''),a.recipient_login) AS recipient_name,
+   i.idzlzk,i.idplxk,i.object_name,i.material_name,i.unit,i.issued_qty,i.received_qty,i.difference
+   FROM lzk.receipt_acts a JOIN lzk.receipt_act_items i USING(idakt)
+   LEFT JOIN public.users u ON lower(trim(u.login))=a.recipient_login
+   WHERE a.idakt=$1 ORDER BY i.id`,[event.idakt]);
+  if(!q.rowCount)throw Error('ACT_NOT_FOUND');
+  const a=q.rows[0], create=event.kind==='created';
+  const fmt=v=>v==null?'—':String(v).replace(/(\.\d*?[1-9])0+$|\.0+$/,'$1').replace('.',',');
+  const header=[create?'📦 Новый акт приема ТМЦ':a.status==='accepted_difference'?'⚠️ Акт принят с расхождениями':'✅ Акт приема ТМЦ принят',
+   'IDAKT: '+a.idakt,'Отправитель: '+a.created_by,'Получатель: '+a.recipient_name,
+   ...(create?[]:['Дата приемки: '+new Date(a.accepted_at).toLocaleString('ru-RU',{timeZone:'Asia/Almaty'})])].join('\n');
+  const lines=q.rows.map(r=>{
+   const label=[r.idzlzk+(r.idplxk?' / '+r.idplxk:''),r.object_name,r.material_name].filter(Boolean).join(' · ').slice(0,350);
+   const unit=r.unit?' '+String(r.unit).slice(0,40):'';
+   return create?label+'\nВыставлено: '+fmt(r.issued_qty)+unit:label+'\nВыставлено: '+fmt(r.issued_qty)+unit+'; принято: '+fmt(r.received_qty)+unit+(Number(r.difference)!==0?'\n⚠️ '+(Number(r.difference)>0?'Недостача: ':'Излишек: ')+fmt(String(r.difference).replace(/^-/ ,''))+unit+' (разница: '+fmt(r.difference)+')':'');
+  });
+  const footer=create?'\n\nНачните приемку в боте или на странице «Приемка ТМЦ».':'';
+  const login=create?a.recipient_login:a.created_by;
+  let message=header, sent=0;
+  for(const line of lines){if(message.length+line.length+footer.length+2>3600){const result=await telegramNsSendToLogin_(login,message);if(!result.sent)return {...result,parts_sent:sent};sent++;message=header;}message+='\n\n'+line;}
+  const result=create?await receiptBotSendStart_(login,message+footer,event.idakt):await telegramNsSendToLogin_(login,message+footer);
+  return {...result,parts_sent:sent+(result.sent?1:0)};
+ }catch(e){console.error('[RECEIPT TELEGRAM]',event.idakt,e.message);return {sent:false,reason:'TELEGRAM_SEND_FAILED'};}
+}
+app.get('/lzk/receipt/recipients',receiptRoute(async(req,db,login)=>{if(login!=='r_gulnur')receiptError('Нет доступа',403); return {rows:(await db.query(`SELECT login, concat_ws(' ',last_name,first_name,middle_name) AS name FROM public.users WHERE is_active=true AND trim(coalesce(login,''))<>'' ORDER BY name,login`)).rows};}));
+app.post('/lzk/receipt/create',receiptRoute(async(req,db,login)=>{
+ if(login!=='r_gulnur')receiptError('Нет доступа',403);
+ const recipient=String(req.body?.recipient||'').trim().toLowerCase(), items=req.body?.items;
+ if(!Array.isArray(items)||!items.length||items.length>500)receiptError('Выберите материалы');
+ if(!(await db.query('SELECT 1 FROM public.users WHERE lower(trim(login))=$1 AND is_active=true',[recipient])).rowCount)receiptError('Получатель не найден');
+ const act=(await db.query('INSERT INTO lzk.receipt_acts(created_by,recipient_login) VALUES($1,$2) RETURNING idakt',[login,recipient])).rows[0];
+ const seen=new Set();
+ for(const i of items){const z=String(i.idzlzk||'').trim(), p=String(i.idplxk||'').trim(), qty=receiptQty(i.issued_qty,true), key=JSON.stringify([z,p]); if(seen.has(key))receiptError('Повтор строки'); seen.add(key);
+ const r=(await db.query(`SELECT r.object_name,r.unit,CASE WHEN $2='' THEN r.material_name ELSE s.component END AS material_name,CASE WHEN $2='' THEN r.fact_qty ELSE s.ordered_qty END AS request_qty FROM lzk.requests r LEFT JOIN lzk.supply s ON s.idzlzk=r.idzlzk AND coalesce(trim(s.idplxk),'')=$2 WHERE r.idzlzk=$1 AND lower(trim(coalesce(r.pto_status,''))) IN ('согласован','согласовано') AND ($2='' OR s.idzlzk IS NOT NULL) AND ($2<>'' OR NOT EXISTS(SELECT 1 FROM lzk.supply x WHERE x.idzlzk=r.idzlzk AND coalesce(trim(x.idplxk),'')<>''))`,[z,p])).rows[0];
+ if(!r||Number(r.request_qty)<=0)receiptError('Заявка недоступна: '+z);
+ const prev=(await db.query(`SELECT coalesce((SELECT received_qty FROM lzk.supply WHERE idzlzk=$1 AND idplxk=$2),0) AS qty`,[z,p])).rows[0].qty;
+ const check=(await db.query(`SELECT $1::numeric <= $2::numeric-$3::numeric-coalesce(sum(i.issued_qty),0) AS ok FROM lzk.receipt_act_items i JOIN lzk.receipt_acts a USING(idakt) WHERE i.idzlzk=$4 AND i.idplxk=$5 AND a.status='pending'`,[qty,r.request_qty,prev,z,p])).rows[0]; if(!check.ok)receiptError('Количество превышает свободный остаток: '+z);
+ await db.query(`INSERT INTO lzk.receipt_act_items(idakt,idzlzk,idplxk,object_name,material_name,unit,request_qty,previous_qty,issued_qty) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,[act.idakt,z,p,r.object_name,r.material_name,r.unit,r.request_qty,prev,qty]); }
+ return {...act,receiptNotification:{kind:"created",idakt:act.idakt}};
+},true));
+app.get('/lzk/receipt/list',receiptRoute(async(req,db,login)=>{return {login,rows:(await db.query(`SELECT a.*,i.id,i.idzlzk,i.idplxk,i.object_name,i.material_name,i.unit,i.request_qty,i.previous_qty,i.issued_qty,i.received_qty,i.difference,coalesce(s.received_qty,0) AS cumulative_qty,i.request_qty-coalesce(s.received_qty,0) AS remaining_qty FROM lzk.receipt_acts a JOIN lzk.receipt_act_items i USING(idakt) LEFT JOIN lzk.supply s ON s.idzlzk=i.idzlzk AND s.idplxk=i.idplxk WHERE $1='r_gulnur' OR a.recipient_login=$1 ORDER BY a.created_at DESC,i.id`,[login])).rows};}));
+// История подтвержденных приемок в Панели снабженца.
+app.get('/lzk/receipt/history',receiptRoute(async(req,db,login)=>{
+ const z=String(req.query.idzlzk||'').trim(), p=String(req.query.idplxk||'').trim();
+ if(!z||z.length>100||p.length>100)receiptError('Некорректная строка');
+ const user=(await db.query(`SELECT lower(trim(coalesce(role_lzk,''))) AS role FROM public.users WHERE lower(trim(login))=$1 AND is_active=true`,[login])).rows[0];
+ const role=user?.role||'';
+ const allowed=['admin','админ','администратор','editor','редактор','operator','оператор','supervisor','супервайзер','supplier','снабженец','pto','пто','initiator','инициатор'];
+ if(login!=='r_gulnur'&&!allowed.includes(role))receiptError('Нет доступа',403);
+ const q=await db.query(`WITH base AS (
+ SELECT r.idzlzk, CASE WHEN $2='' THEN r.fact_qty ELSE s.ordered_qty END AS request_qty,
+ coalesce(s.received_qty,0) AS total_qty
+ FROM lzk.requests r LEFT JOIN lzk.supply s ON s.idzlzk=r.idzlzk AND coalesce(trim(s.idplxk),'')=$2
+ WHERE r.idzlzk=$1 AND lower(trim(coalesce(r.pto_status,''))) IN ('согласован','согласовано')
+ AND ($2='' OR s.idzlzk IS NOT NULL)
+ AND ($3=false OR lower(trim(coalesce(r.initiator,'')))=$4)
+ ), history AS (
+ SELECT a.idakt,a.accepted_at,a.accepted_by,a.recipient_login,i.issued_qty,i.received_qty,i.difference,
+ coalesce(nullif(trim(concat_ws(' ',u.last_name,u.first_name,u.middle_name)),''),a.recipient_login) AS recipient_name
+ FROM lzk.receipt_act_items i JOIN lzk.receipt_acts a USING(idakt)
+ LEFT JOIN public.users u ON lower(trim(u.login))=lower(trim(a.recipient_login))
+ WHERE i.idzlzk=$1 AND i.idplxk=$2 AND a.status IN ('accepted','accepted_difference') AND i.received_qty IS NOT NULL
+ ) SELECT base.*, base.request_qty-base.total_qty AS remaining_qty,
+ coalesce((SELECT sum(received_qty) FROM history),0) AS acts_qty,
+ base.total_qty-coalesce((SELECT sum(received_qty) FROM history),0) AS legacy_qty,
+ coalesce((SELECT json_agg(history ORDER BY accepted_at,idakt) FROM history),'[]'::json) AS rows FROM base`,[z,p,login!=='r_gulnur'&&['initiator','инициатор'].includes(role),login]);
+ if(!q.rowCount)receiptError('Строка недоступна',404);
+ return q.rows[0];
+}));
+async function receiptAcceptShared_(req,db,login){const id=String(req.body?.idakt||''),items=req.body?.items; const a=(await db.query('SELECT * FROM lzk.receipt_acts WHERE idakt=$1 FOR UPDATE',[id])).rows[0]; if(!a||a.recipient_login!==login)receiptError('Нет доступа',403); if(a.status!=='pending')receiptError('Акт уже принят',409); const rows=(await db.query('SELECT * FROM lzk.receipt_act_items WHERE idakt=$1 ORDER BY id',[id])).rows; if(!Array.isArray(items)||items.length!==rows.length||new Set(items.map(i=>String(i.id))).size!==rows.length)receiptError('Заполните все строки'); let diff=false;
+ for(const r of rows){const i=items.find(x=>String(x.id)===String(r.id)); if(!i)receiptError('Неверная строка');const qty=receiptQty(i.received_qty); if(Number(qty)>Number(r.issued_qty))receiptError("Получено больше выставленного"); if(Number(qty)!==Number(r.issued_qty))diff=true;
+ await db.query(`INSERT INTO lzk.supply(idzlzk,idplxk,received_qty,created_at,updated_at) VALUES($1,$2,$3,now(),now()) ON CONFLICT(idzlzk,idplxk) DO UPDATE SET received_qty=coalesce(lzk.supply.received_qty,0)+EXCLUDED.received_qty,updated_at=now()`,[r.idzlzk,r.idplxk,qty]);
+ await db.query('UPDATE lzk.receipt_act_items SET received_qty=$1 WHERE id=$2',[qty,r.id]); }
+ await db.query('UPDATE lzk.receipt_acts SET status=$1,accepted_by=$2,accepted_at=now() WHERE idakt=$3',[diff?'accepted_difference':'accepted',login,id]); return {idakt:id,receiptNotification:{kind:"accepted",idakt:id}};}
+app.post('/lzk/receipt/accept',receiptRoute(receiptAcceptShared_,true));
+
+
+// Telegram receipt workflow. Existing HR notifications and /start,/id are unchanged.
+const receiptBotSessions_=new Map();
+const receiptBotLocks_=new Set();
+const receiptBotTtl_=30*60*1000;
+async function receiptBotSend_(chat,text,buttons){
+ return telegramNsQuery_('sendMessage',{chat_id:String(chat),text:String(text).slice(0,3900),...(buttons?{reply_markup:{inline_keyboard:buttons}}:{})});
+}
+async function receiptBotSendStart_(login,message,id){
+ const q=await pool.query('SELECT chat_id::text AS chat_id FROM public.telegram_users WHERE login=$1',[login]);
+ if(!q.rowCount)return {sent:false,reason:'TELEGRAM_CHAT_NOT_LINKED'};
+ await receiptBotSend_(q.rows[0].chat_id,message,[[{text:'Заполнить приемку',callback_data:'rc:start:'+id}]]);return {sent:true};
+}
+async function receiptBotLogin_(chat){
+ const q=await pool.query(`SELECT lower(trim(t.login)) AS login FROM public.telegram_users t JOIN public.users u ON lower(trim(u.login))=lower(trim(t.login)) WHERE t.chat_id=$1 AND u.is_active=true`,[chat]);return q.rows[0]?.login;
+}
+function receiptBotButton_(text,action){return {text,callback_data:'rc:'+action};}
+async function receiptBotList_(chat,login){
+ const q=await pool.query(`SELECT a.idakt,count(*)::int AS n FROM lzk.receipt_acts a JOIN lzk.receipt_act_items i USING(idakt) WHERE a.recipient_login=$1 AND a.status='pending' GROUP BY a.idakt,a.created_at ORDER BY a.created_at DESC LIMIT 50`,[login]);
+ await receiptBotSend_(chat,q.rowCount?'Выберите акт приема ТМЦ (последние 50):':'Нет актов, ожидающих приемки.',q.rows.map(r=>[receiptBotButton_(r.idakt+' · строк: '+r.n,'start:'+r.idakt)]));
+}
+function receiptBotFormatQty_(v){return Number(v).toLocaleString('ru-RU',{maximumFractionDigits:6,useGrouping:false});}
+async function receiptBotEditMenu_(chat,state){
+ state.expires=Date.now()+receiptBotTtl_;
+ state.nonce=crypto.randomBytes(8).toString('hex');
+ const start=state.editPage||0, end=Math.min(start+20,state.rows.length);
+ const buttons=state.rows.slice(start,end).map((r,i)=>[receiptBotButton_(r.idzlzk+(r.idplxk?' / '+r.idplxk:'')+' — '+receiptBotFormatQty_(state.values[start+i]),'pick:'+state.nonce+':'+(start+i))]);
+ const nav=[];if(start>0)nav.push(receiptBotButton_('← Назад','page:'+state.nonce+':'+(start-20)));if(end<state.rows.length)nav.push(receiptBotButton_('Далее →','page:'+state.nonce+':'+end));if(nav.length)buttons.push(nav);
+ buttons.push([receiptBotButton_('К подтверждению','review:'+state.nonce)]);
+ await receiptBotSend_(chat,'Акт '+state.id+' — выберите позицию для изменения количества:',buttons);
+}
+async function receiptBotPrompt_(chat,state){
+ state.expires=Date.now()+receiptBotTtl_;
+ const r=state.rows[state.index];
+ if(!r){const lines=state.rows.map((x,i)=>x.idzlzk+(x.idplxk?' / '+x.idplxk:'')+': '+receiptBotFormatQty_(state.values[i])+' из '+receiptBotFormatQty_(x.issued_qty));
+ let part='Акт '+state.id+' — проверьте количество:';for(const line of lines){if(part.length+line.length>3500){await receiptBotSend_(chat,part);part='Продолжение '+state.id;}part+='\n'+line;}
+ await receiptBotSend_(chat,part+'\nПодтвердить приемку?',[[receiptBotButton_('✓ Принять акт','confirm:'+state.nonce)],[receiptBotButton_('Изменить количество','edit:'+state.nonce),receiptBotButton_('Отмена','cancel:'+state.nonce)]]);return;}
+ await receiptBotSend_(chat,`Акт ${state.id}\nМатериал ${state.index+1} из ${state.rows.length}\n${r.idzlzk}${r.idplxk?' / '+r.idplxk:''}\n${String(r.material_name||'').slice(0,500)}\nВыставлено: ${receiptBotFormatQty_(r.issued_qty)} ${r.unit||''}\n${state.editing?'Ранее введено: '+receiptBotFormatQty_(state.values[state.index])+'\nВведите новое количество в поле «Сообщение» и отправьте.':'Введите фактическое количество в поле «Сообщение» и отправьте.'}`,[[receiptBotButton_('Получено полностью','full:'+state.nonce+':'+state.index)],[receiptBotButton_('Не получено — 0','zero:'+state.nonce+':'+state.index)],[receiptBotButton_('Отмена','cancel:'+state.nonce)]]);
+}
+async function receiptBotConfirm_(chat,login,state){
+ let db=await pool.connect(), data;
+ try{await db.query('BEGIN');await db.query('SELECT pg_advisory_xact_lock(872601)');
+ const current=await db.query(`SELECT 1 FROM public.telegram_users t JOIN public.users u ON lower(trim(u.login))=lower(trim(t.login)) WHERE t.chat_id=$1 AND lower(trim(t.login))=$2 AND u.is_active=true`,[chat,login]);if(!current.rowCount)receiptError('Нет доступа',403);
+ data=await receiptAcceptShared_({body:{idakt:state.id,items:state.rows.map((r,i)=>({id:r.id,received_qty:state.values[i]}))}},db,login);await db.query('COMMIT');
+ }catch(e){await db.query('ROLLBACK').catch(()=>{});throw e;}finally{db.release();}
+ receiptBotSessions_.delete(chat);const notify=await receiptNotify_(data.receiptNotification);
+ await receiptBotSend_(chat,'✅ Акт '+state.id+' принят. '+(notify.sent?'Гулнур уведомлена.':'Не удалось доставить уведомление Гулнур.'));
+}
+async function receiptBotUpdate_(update){
+ const cb=update?.callback_query,m=cb?.message||update?.message;
+ if(m?.chat?.type!=='private')return false;
+ const chat=String(m.chat.id),txt=String(update?.message?.text||'').trim(),action=String(cb?.data||'');
+ let st=receiptBotSessions_.get(chat);if(st&&st.expires<Date.now()){receiptBotSessions_.delete(chat);st=null;}
+ if(!action.startsWith('rc:')&&!/^\/receipt(?:@\w+)?(?:\s|$)/i.test(txt)&&!(st&&txt&&!txt.startsWith('/')))return false;
+ if(String((cb?.from||update?.message?.from)?.id)!==chat)return true;
+ if(cb)await telegramNsQuery_('answerCallbackQuery',{callback_query_id:cb.id}).catch(()=>{});
+ if(receiptBotLocks_.has(chat)){await receiptBotSend_(chat,'Предыдущая операция еще выполняется.');return true;}
+ receiptBotLocks_.add(chat);
+ try{
+ const login=await receiptBotLogin_(chat);if(!login){await receiptBotSend_(chat,'Ваш Telegram не привязан к действующему рабочему логину.');return true;}
+ if(/^\/receipt(?:@\w+)?(?:\s|$)/i.test(txt)){receiptBotSessions_.delete(chat);await receiptBotList_(chat,login);return true;}
+ if(action.startsWith('rc:start:')){
+ const id=action.split(':')[2];if(!/^AKT\d+$/.test(id))return true;
+ const q=await pool.query(`SELECT i.* FROM lzk.receipt_act_items i JOIN lzk.receipt_acts a USING(idakt) WHERE a.idakt=$1 AND a.recipient_login=$2 AND a.status='pending' ORDER BY i.id`,[id,login]);
+ if(!q.rowCount){await receiptBotSend_(chat,'Акт уже принят или недоступен.');return true;}
+ st={id,login,rows:q.rows,index:0,values:[],nonce:crypto.randomBytes(8).toString('hex')};receiptBotSessions_.set(chat,st);await receiptBotPrompt_(chat,st);return true;}
+ if(!st||st.login!==login){await receiptBotSend_(chat,'Сессия завершена. Нажмите «Заполнить приемку» в исходном уведомлении.');return true;}
+ const parts=action.split(':');if(cb&&parts[2]!==st.nonce){await receiptBotSend_(chat,'Эта кнопка устарела. Используйте последнее сообщение.');return true;}
+ if(parts[1]==='cancel'){receiptBotSessions_.delete(chat);await receiptBotSend_(chat,'Ввод отменен. Акт не изменен.');return true;}
+ if(parts[1]==='edit'&&st.index===st.rows.length){st.editPage=0;await receiptBotEditMenu_(chat,st);return true;}
+ if(parts[1]==='page'&&st.index===st.rows.length){const n=Number(parts[3]);if(Number.isInteger(n)&&n>=0&&n<st.rows.length&&n%20===0){st.editPage=n;await receiptBotEditMenu_(chat,st);}return true;}
+ if(parts[1]==='pick'&&st.index===st.rows.length){const n=Number(parts[3]);if(Number.isInteger(n)&&n>=0&&n<st.rows.length){st.index=n;st.editing=true;st.nonce=crypto.randomBytes(8).toString('hex');await receiptBotPrompt_(chat,st);}return true;}
+ if(parts[1]==='review'&&st.index===st.rows.length){st.nonce=crypto.randomBytes(8).toString('hex');await receiptBotPrompt_(chat,st);return true;}
+ if(parts[1]==='confirm'&&st.index===st.rows.length){await receiptBotConfirm_(chat,login,st);return true;}
+ const r=st.rows[st.index];if(!r){await receiptBotSend_(chat,'Используйте кнопку подтверждения или изменения.');return true;}
+ if(cb&&(!['full','zero'].includes(parts[1])||Number(parts[3])!==st.index))return true;
+ const qty=receiptQty(cb?(parts[1]==='full'?r.issued_qty:'0'):txt);if(Number(qty)>Number(r.issued_qty))receiptError('Количество больше выставленного. Введите другое значение.');
+ st.values[st.index]=qty;if(st.editing){st.editing=false;st.index=st.rows.length;st.nonce=crypto.randomBytes(8).toString('hex');}else{st.index++;}await receiptBotPrompt_(chat,st);
+ }catch(e){console.error('[RECEIPT BOT]',e.message);await receiptBotSend_(chat,e.status?e.message:'Ошибка приемки. Проверьте статус на сайте или через /receipt.').catch(()=>{});}
+ finally{receiptBotLocks_.delete(chat);}return true;
+}
+setInterval(()=>{for(const [chat,s] of receiptBotSessions_)if(s.expires<Date.now()&&!receiptBotLocks_.has(chat))receiptBotSessions_.delete(chat);},60000).unref();
+
+// Contracts: first stage, authenticated submission and inbox.
+async function contractsActor(req, db=pool) {
+  const a=await getAuthenticatedFtUser(req,db);
+  if(!a) return null;
+  const r=await db.query(`SELECT login,role_contracts,concat_ws(' ',last_name,first_name,middle_name) AS full_name FROM public.users WHERE login=$1 AND is_active=true`,[a.login]);
+  return r.rows[0] || null;
+}
+const contractsSubmitRoles=['init','rp','snab','pto','mech','admin'];
+const contractsReadAll=['law','admin'];
+function contractsRecord(row) {
+  return {...row.extra_data,id:row.request_no,init:row.initiator_name,st:({submitted:'ok',in_progress:'work',returned:'ret',rejected:'rej'})[row.status]||'ok',lawyerLogin:row.lawyer_login||'',conId:'',steps:[]};
+}
+app.get('/contracts/approvers',async(req,res)=>{
+ try{const a=await contractsActor(req);if(!a)return res.status(401).json({success:false,message:'Войдите в систему'});
+ if(!contractsReadAll.includes(a.role_contracts))return res.status(403).json({success:false,message:'Нет доступа'});
+ const rows=await contractsApprovalUsers(pool,a.login);res.set('Cache-Control','no-store').json({success:true,rows:rows.map(({login,name})=>({login,name}))});
+ }catch(e){console.error('CONTRACTS APPROVERS',e);res.status(500).json({success:false,message:'Ошибка загрузки сотрудников'});}
+});
+async function contractsApprovalUsers(db,exclude=''){
+ return (await db.query(`SELECT lower(trim(login)) AS login,role_contracts AS role,trim(concat_ws(' ',nullif(trim(last_name),''),nullif(trim(first_name),''),nullif(trim(middle_name),''))) AS name FROM public.users WHERE is_active=true AND nullif(trim(login),'') IS NOT NULL AND lower(trim(login))<>lower(trim($1)) AND role_contracts=ANY($2::text[]) AND nullif(trim(last_name),'') IS NOT NULL ORDER BY last_name,first_name,middle_name,login`,[exclude,['init','law','snab','pto','mech','acc','rp','dirb','dir','fin','admin','obs']])).rows;
+}
+async function contractsValidateApprovers(db,list,actor){
+ if(!Array.isArray(list)||!list.length||list.length>50)throw Object.assign(new Error('Выберите от 1 до 50 согласующих'),{status:400});
+ const users=await contractsApprovalUsers(db,actor),seen=new Set();return list.map(x=>{const login=String(x?.login||'').trim().toLowerCase(),u=users.find(y=>y.login===login);if(!u||seen.has(login))throw Object.assign(new Error('Недоступный или повторный согласующий: '+login),{status:400});seen.add(login);return {login:u.login,name:u.name};});
+}
+app.get('/contracts/requests',async(req,res)=>{
+  try {
+    const a=await contractsActor(req); if(!a) return res.status(401).json({success:false,message:'Войдите в систему'});
+    const role=a.role_contracts;
+    if(!contractsReadAll.includes(role)&&!contractsSubmitRoles.includes(role)&&!['acc','dirb','dir','fin','obs'].includes(role)) return res.status(403).json({success:false,message:'Нет доступа к заявкам'});
+    const r=await pool.query(`SELECT * FROM contracts.requests WHERE status IN ('submitted','in_progress','returned','rejected') AND ($1::boolean OR initiator_login=$2) ORDER BY id DESC`,[contractsReadAll.includes(role),a.login]);
+    const drafts=(await pool.query(`SELECT d.*,r.request_no,r.lawyer_login,(SELECT jsonb_agg(jsonb_build_object('step_no',ap.step_no,'decided_at',ap.decided_at,'started_at',ap.started_at)) FROM contracts.draft_approvals ap WHERE ap.draft_id=d.id AND ap.revision=d.revision) AS approval_times FROM contracts.draft_documents d JOIN contracts.requests r ON r.id=d.request_id WHERE r.status='in_progress' AND (r.lawyer_login=$1 OR r.initiator_login=$1 OR d.data->>'flowStatus' IN ('signed','reg') OR d.data->>'signerLogin'=$1 OR EXISTS (SELECT 1 FROM contracts.draft_approvals ap WHERE ap.draft_id=d.id AND ap.revision=d.revision AND ap.approver_login=$1 AND ap.status IN ('pending','approved','returned','rejected')))`,[a.login])).rows.map(contractsDraftRecord);
+    if(['init','obs'].includes(role)){for(const d of drafts){if(!r.rows.some(x=>x.request_no===d.reqId&&x.initiator_login===a.login)){for(const k of ['sum','bank','phone','email','addr','advance','defer','bin','pSigner','pBasis','conds'].concat(["advanceAmount", "branch", "buyerDetails", "buyerName", "buyerSigner", "customerAuthorityDate", "customerAuthorityNo", "customerName", "deliveryAddress", "equipment", "mainContractDate", "mainContractNo", "project", "rate", "sellerBasis", "sellerDetails", "sellerName", "sellerSigner", "specification", "startDate", "vehicleDescription", "vehicleNo", "warrantyWords"]))delete d[k];d.files=(d.files||[]).filter(f=>f.signed);}}}
+    if(contractsDraftRoles.includes(role)){for(const d of drafts){if(['work','ret'].includes(d.st))d.routePreview=await contractsRoute(pool,d);}}
+    const rows=r.rows.map(contractsRecord);for(const row of rows){const d=drafts.find(x=>x.reqId===row.id);if(d)row.conId=d.id;}
+    res.set('Cache-Control','no-store').json({success:true,rows,drafts,user:{name:a.full_name,role,login:a.login}});
+  }catch(e){console.error('CONTRACTS LIST',e);res.status(500).json({success:false,message:'Ошибка загрузки заявок'});}
+});
+app.post('/contracts/requests',async(req,res)=>{
+  let db;
+  try{
+    db=await pool.connect(); const a=await contractsActor(req,db);
+    if(!a) return res.status(401).json({success:false,message:'Войдите в систему'});
+    if(!contractsSubmitRoles.includes(a.role_contracts)) return res.status(403).json({success:false,message:'Нет права создавать заявки'});
+    const secret=String(process.env.CONTRACTS_GAS_SECRET||'');
+    if(secret.length<32) return res.status(503).json({success:false,message:'Не настроен CONTRACTS_GAS_SECRET на Render'});
+    const raw=req.body?.signedPayload, sig=String(req.get('X-Contracts-Signature')||'');
+    if(typeof raw!=='string'||! /^[a-f0-9]{64}$/.test(sig)) return res.status(403).json({success:false,message:'Требуется загрузка через Google Apps Script'});
+    const expected=crypto.createHmac('sha256',secret).update(raw,'utf8').digest('hex');
+    if(!crypto.timingSafeEqual(Buffer.from(sig,'hex'),Buffer.from(expected,'hex'))) return res.status(403).json({success:false,message:'Неверная подпись загрузки'});
+    const b=JSON.parse(raw); if(b.login!==a.login||Math.abs(Date.now()-Number(b.ts))>300000||!Number.isFinite(Number(b.ts)))return res.status(403).json({success:false,message:'Подпись устарела или не соответствует аккаунту'});
+    const f=b.record||{}, files=Array.isArray(b.files)?b.files:[];
+    const str=(k)=>String(f[k]??'').trim();
+    const fail=(message)=>res.status(400).json({success:false,message});
+    if(!['sub','subgu','subkaz','sup','goods','services','rent','transport','rentbare','kpt','sale','financehelp','personalcar','agreement','addagreement','nontyp'].includes(str('type'))||!str('obj')||!str('subj')||!str('party')||!Number.isFinite(Number(f.sum))||Number(f.sum)<=0||Number(f.sum)>=1e16||!/^\d{4}-\d{2}-\d{2}$/.test(str('term'))||!Number.isFinite(Date.parse(str('term')))||!['lzk','obj','task','opex','subc','emerg'].includes(str('basis'))||!['kp1','kp3','single'].includes(str('cp'))||!['too','ip'].includes(str('form'))) return fail('Проверьте обязательные поля заявки');
+    if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(str('email'))||str('phone').replace(/\D/g,'').length<10) return fail('Проверьте контакты контрагента');
+    if(files.length>40) return fail('Не более 40 файлов');
+    let total=0; const clean=[];
+    for(const x of files){
+      if(!/^(basis|cp|rnew|cd:(reg|head|poa|vat|gsl|cert|tp|tpo|enc|own|rek))$/.test(x.key)||! /^[A-Za-z0-9_-]{10,200}$/.test(String(x.driveId||''))||!Number.isSafeInteger(x.size)||x.size<=0)return fail('Некорректный файл');
+      total+=x.size; if(total>10*1024*1024)return fail('Общий размер файлов не более 10 МБ');
+      const name=String(x.name||'').slice(0,250); if(!name)return fail('Нет имени файла');
+      clean.push({key:x.key,name,driveId:x.driveId});
+    }
+    const count=k=>clean.filter(x=>x.key===k).length;
+    if(str('basis')!=='subc'&&!count('basis'))return fail('Прикрепите основание');
+    if(str('basis')==='subc'&&(!str('ref')||!str('refNote')))return fail('Укажите договор и пояснение');
+    if(str('basis')==='lzk'&&!str('grp'))return fail('Выберите группу ТМЦ');
+    if(str('cp')==='kp1'&&(Number(f.sum)>2000000||count('cp')<1)||str('cp')==='kp3'&&count('cp')<3||['frame','single'].includes(str('cp'))&&!str('cpNote'))return fail('Проверьте документы выбора контрагента');
+    const required=['reg','head','rek']; const spec={sub:str('form')==='too'?'gsl':null,subgu:str('form')==='too'?'gsl':null,subkaz:str('form')==='too'?'gsl':null,sup:'cert',rent:'tp',transport:'tp',rentbare:'tp',kpt:'tpo',prem:'own'}[str('type')]; if(spec)required.push(spec);
+    if(required.some(k=>!count('cd:'+k)))return fail('Не приложены обязательные документы контрагента');
+    const day=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Almaty',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date()); const date=Object.fromEntries(day.map(p=>[p.type,p.value])); const today=date.year+'-'+date.month+'-'+date.day;
+    const rec={}; for(const k of ['type','sub','obj','urg','party','bin','phone','email','subj','vat','term','conds','basis','grp','ref','refNote','form','cp','cpNote'])rec[k]=str(k).slice(0,10000);
+    Object.assign(rec,{sum:Number(f.sum),paid:f.paid===true&&str('basis')==='opex',d:today,okDate:today,dept:'',demo:false,steps:[],files:[],basisFiles:[],cpFiles:[],cdocs:{},hist:[today+' · '+a.full_name+': заявка подана → передана юристу']});
+    await db.query('BEGIN');
+    const seq=await db.query("SELECT nextval('contracts.request_no_seq') AS n"); const no='ЗД-'+date.year+'-'+String(seq.rows[0].n).padStart(3,'0');
+    const ins=await db.query(`INSERT INTO contracts.requests(request_no,initiator_login,initiator_name,contract_type,contract_subtype,object_code,contractor,contractor_bin,contractor_form,subject,amount,vat,urgency,basis_type,basis_note,conditions,cp_type,cp_note,contractor_email,contractor_phone,deadline,status,submitted_at,extra_data) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,'submitted',now(),$22) RETURNING id`,[no,a.login,a.full_name,rec.type,rec.sub,rec.obj,rec.party,rec.bin,rec.form,rec.subj,rec.sum,rec.vat,rec.urg,rec.basis,rec.refNote,rec.conds,rec.cp,rec.cpNote,rec.email,rec.phone,rec.term,JSON.stringify(rec)]);
+    for(const x of clean){const url='https://drive.google.com/file/d/'+x.driveId+'/view'; const fr=await db.query(`INSERT INTO contracts.request_files(request_id,file_type,file_name,file_url,uploaded_by) VALUES($1,$2,$3,$4,$5) RETURNING id`,[ins.rows[0].id,x.key,x.name,url,a.login]); const item={name:x.name,fileId:String(fr.rows[0].id),ver:1,who:a.full_name,date:today}; if(x.key.startsWith('cd:'))(rec.cdocs[x.key.slice(3)]??=[]).push(item); else rec[({basis:'basisFiles',cp:'cpFiles',rnew:'files'})[x.key]].push(item);}
+    await db.query('UPDATE contracts.requests SET extra_data=$2 WHERE id=$1',[ins.rows[0].id,JSON.stringify(rec)]); await db.query('COMMIT');
+    res.json({success:true,row:contractsRecord({extra_data:rec,request_no:no,initiator_name:a.full_name})});
+  }catch(e){if(db)await db.query('ROLLBACK').catch(()=>{});console.error('CONTRACTS CREATE',e);res.status(500).json({success:false,message:'Ошибка записи заявки в PostgreSQL. Проверьте Render Logs'});}finally{if(db)db.release();}
+});
+// Lawyer decisions: atomic status transition and audit history.
+app.post('/contracts/requests/:no/decision', async(req,res)=>{
+  let db, tx=false;
+  try {
+    db=await pool.connect(); const a=await contractsActor(req,db);
+    if(!a) return res.status(401).json({success:false,message:'Войдите в систему'});
+    if(!contractsReadAll.includes(a.role_contracts)) return res.status(403).json({success:false,message:'Нет права принимать решение'});
+    const no=String(req.params.no||'');
+    const action=String(req.body?.action||'');
+    const comment=String(req.body?.comment||'').trim();
+    const transitions={take:['in_progress','взял в работу'],return:['returned','вернул на доработку'],reject:['rejected','отклонил']};
+    if(!Object.hasOwn(transitions,action)||comment.length>4000||(action!=='take'&&!comment)||!/^ЗД-\d{4}-\d+$/.test(no))return res.status(400).json({success:false,message:'Проверьте действие и комментарий (до 4000 символов)'});
+    await db.query('BEGIN'); tx=true;
+    const q=await db.query('SELECT * FROM contracts.requests WHERE request_no=$1 FOR UPDATE',[no]);
+    if(!q.rowCount){await db.query('ROLLBACK');tx=false;return res.status(404).json({success:false,message:'Заявка не найдена'});}
+    const r=q.rows[0];
+    if(r.status!=='submitted'){await db.query('ROLLBACK');tx=false;return res.status(409).json({success:false,message:'Решение по заявке уже принято. Обновите страницу.'});}
+    const [status,label]=transitions[action];
+    const rec={...r.extra_data}; const when=new Date();
+    const stamp=new Intl.DateTimeFormat('ru-RU',{timeZone:'Asia/Almaty',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).format(when);
+    rec.hist=[...(Array.isArray(rec.hist)?rec.hist:[]),stamp+' · '+a.full_name+': '+label+(comment?' — «'+comment+'»':'')];
+    rec.retNote=action==='take'?'':comment; rec.lawyer=a.full_name;
+    const updated=await db.query('UPDATE contracts.requests SET status=$2, lawyer_login=$3, updated_at=now(), extra_data=$4::jsonb WHERE id=$1 RETURNING *',[r.id,status,a.login,JSON.stringify(rec)]);
+    await db.query('INSERT INTO contracts.request_history(request_id,old_status,new_status,action,actor_login,actor_name,comment) VALUES($1,$2,$3,$4,$5,$6,$7)',[r.id,r.status,status,action,a.login,a.full_name,comment]);
+    await db.query('COMMIT');tx=false;
+    res.set('Cache-Control','no-store').json({success:true,row:contractsRecord(updated.rows[0])});
+  }catch(e){if(db&&tx)await db.query('ROLLBACK').catch(()=>{});console.error('CONTRACTS DECISION',e);res.status(500).json({success:false,message:'Не удалось сохранить решение. Проверьте Render Logs'});}finally{if(db)db.release();}
+});
+
+app.get('/contracts/request-files/:id',async(req,res)=>{
+  try{const a=await contractsActor(req);if(!a)return res.sendStatus(401);if(!/^\d+$/.test(req.params.id))return res.sendStatus(400);
+  const r=await pool.query(`SELECT f.file_url FROM contracts.request_files f JOIN contracts.requests r ON r.id=f.request_id LEFT JOIN contracts.draft_documents d ON d.request_id=r.id WHERE f.id=$1 AND ((($2::boolean OR r.initiator_login=$3) AND (f.file_type IS DISTINCT FROM 'contract_version' OR r.lawyer_login=$3 OR r.initiator_login=$3)) OR (d.data->>'signerLogin'=$3 AND f.file_type='contract_version') OR ($4::boolean AND d.data->>'flowStatus' IN ('signed','reg') AND f.file_type='contract_signed') OR EXISTS (SELECT 1 FROM contracts.draft_approvals ap WHERE ap.draft_id=d.id AND ap.revision=d.revision AND ap.approver_login=$3 AND ap.status IN ('pending','approved','returned','rejected')))`,[req.params.id,contractsReadAll.includes(a.role_contracts),a.login,['init','law','snab','pto','mech','acc','rp','dirb','dir','fin','admin','obs'].includes(a.role_contracts)]);
+  if(!r.rowCount)return res.sendStatus(404);
+  const url=String(r.rows[0].file_url||'');
+  res.set('Cache-Control','no-store');
+  if(url.startsWith('data:application/octet-stream;base64,'))return res.json({success:true,data:url.split(',')[1],mime:'application/octet-stream'});
+  const match=/^https:\/\/drive\.google\.com\/file\/d\/([A-Za-z0-9_-]+)\/view$/.exec(url);
+  if(!match)return res.sendStatus(404);
+  return res.json({success:true,driveId:match[1]});
+  }catch(e){console.error('CONTRACTS FILE',e);res.sendStatus(500);}
+});
+
+// Contract drafts: one draft per accepted request, editable by its assigned lawyer.
+const contractsDraftRoles=['law','admin'];
+function contractsDraftRecord(r){
+  return {...r.data,id:'ЧД-'+r.request_no.slice(3),reqId:r.request_no,st:r.data.flowStatus||'work',revision:r.revision,lawyer:r.lawyer_name,lawyerLogin:r.lawyer_login,steps:(r.data.flowSteps||[]).map((step,i)=>{const t=(r.approval_times||[]).find(x=>Number(x.step_no)===i+1);return t?{...step,decidedAt:t.decided_at||step.decidedAt,startedAt:t.started_at||step.startedAt}:step;}),demo:false};
+}
+function contractsDraftOwner(a,r){return contractsDraftRoles.includes(a.role_contracts)&&a.login===r.lawyer_login;}
+function contractsDraftText(v,n=10000){return String(v??'').slice(0,n);}
+function contractsDraftClean(input,old){
+  const x={...old};
+  for(const k of ['city','party','bin','phone','email','addr','bank','pSigner','pBasis','subj','vat','term','baseNo','numCode','conds'].concat(["advanceAmount", "branch", "buyerDetails", "buyerName", "buyerSigner", "customerAuthorityDate", "customerAuthorityNo", "customerName", "deliveryAddress", "equipment", "mainContractDate", "mainContractNo", "project", "rate", "sellerBasis", "sellerDetails", "sellerName", "sellerSigner", "specification", "startDate", "vehicleDescription", "vehicleNo", "warrantyWords"])) if(Object.hasOwn(input,k)) x[k]=contractsDraftText(input[k]);
+  for(const k of ['sum','advance','defer','warranty']) if(Object.hasOwn(input,k)){
+    const v=input[k];if(v===''){x[k]='';continue;}const n=Number(v);
+    if(!Number.isFinite(n)||n<0||n>=1e16||(k==='advance'&&n>100)) throw Object.assign(new Error('Некорректное числовое поле: '+k),{status:400});x[k]=n;
+  }
+  if(old.num && x.numCode!==old.numCode) throw Object.assign(new Error('Шифр предмета уже закреплен за номером договора'),{status:409});
+  if(input.cpChk&&typeof input.cpChk==='object')x.cpChk={reg:input.cpChk.reg===true,tax:input.cpChk.tax===true,fake:input.cpChk.fake===true};
+  return x;
+}
+async function contractsDraftQuery(db,no,lock=false){
+  return (await db.query(`SELECT d.*,r.request_no,r.lawyer_login,r.status AS request_status FROM contracts.draft_documents d JOIN contracts.requests r ON r.id=d.request_id WHERE r.request_no=$1 ${lock?'FOR UPDATE OF d,r':''}`,[no])).rows[0];
+}
+async function contractsDraftSnapshot(db,r,a){
+  await db.query('INSERT INTO contracts.draft_document_revisions(draft_id,revision,data,actor_login) VALUES($1,$2,$3::jsonb,$4)',[r.id,r.revision,JSON.stringify(r.data),a.login]);
+}
+app.post('/contracts/drafts',async(req,res)=>{
+  let db,tx=false;
+  try{
+    db=await pool.connect();const a=await contractsActor(req,db);if(!a)return res.sendStatus(401);
+    if(!contractsDraftRoles.includes(a.role_contracts))return res.status(403).json({success:false,message:'Нет доступа'});
+    const no=String(req.body?.requestNo||'');if(!/^ЗД-\d{4}-\d+$/.test(no))return res.status(400).json({success:false,message:'Выберите принятую заявку'});
+    await db.query('BEGIN');tx=true;
+    const r=(await db.query('SELECT * FROM contracts.requests WHERE request_no=$1 FOR UPDATE',[no])).rows[0];
+    if(!r||!contractsDraftOwner(a,r)||r.status!=='in_progress')return res.status(403).json({success:false,message:'Заявка не закреплена за вами или не принята в работу'});
+    let d=await contractsDraftQuery(db,no);
+    if(!d){
+      const f=r.extra_data||{},tk=r.contract_type==='sub'?(r.contract_subtype==='kaz'?'subkaz':'subgu'):r.contract_type;
+      // Тип договора берётся из заявки; шаблон не требуется.
+      const data={type:r.contract_type,sub:r.contract_subtype||'',obj:r.object_code,party:r.contractor,bin:r.contractor_bin,phone:r.contractor_phone,email:r.contractor_email,subj:r.subject,sum:Number(r.amount),vat:r.vat,term:f.term||String(r.deadline||'').slice(0,10),conds:r.conditions||'',city:'г. Астана',addr:'',bank:'',pSigner:'',pBasis:'Устава',advance:'',defer:'',warranty:'',baseNo:'',numCode:'',num:'',date:'',until:'',exec:'',signType:'',signer:'Касенов Ермек Ергазыевич',files:[],devs:[],cpChk:{reg:false,tax:false,fake:false},hist:[],template:tk};
+      await db.query('INSERT INTO contracts.draft_documents(request_id,lawyer_name,data) VALUES($1,$2,$3::jsonb)',[r.id,a.full_name,JSON.stringify(data)]);
+      d=await contractsDraftQuery(db,no);await contractsDraftSnapshot(db,d,a);
+      await db.query('INSERT INTO contracts.request_history(request_id,old_status,new_status,action,actor_login,actor_name,comment) VALUES($1,$2,$2,$3,$4,$5,$6)',[r.id,r.status,'draft_created',a.login,a.full_name,'Создан черновик договора']);
+    }
+    await db.query('COMMIT');tx=false;res.json({success:true,draft:contractsDraftRecord(d)});
+  }catch(e){console.error('CONTRACTS DRAFT CREATE',e);res.status(500).json({success:false,message:'Не удалось создать черновик'});}finally{if(db){if(tx)await db.query('ROLLBACK').catch(()=>{});db.release();}}
+});
+app.get('/contracts/drafts/:no',async(req,res)=>{
+  try{const a=await contractsActor(req);if(!a)return res.sendStatus(401);const d=await contractsDraftQuery(pool,req.params.no);if(!d||!contractsDraftOwner(a,d)||d.request_status!=='in_progress'||!['work','ret','signed','reg'].includes(d.data.flowStatus||'work'))return res.status(404).json({success:false,message:'Черновик недоступен'});res.set('Cache-Control','no-store').json({success:true,draft:contractsDraftRecord(d),user:{login:a.login,role:a.role_contracts}});}catch(e){console.error('CONTRACTS DRAFT READ',e);res.status(500).json({success:false,message:'Ошибка чтения черновика'});}
+});
+app.post('/contracts/drafts/:no/save',async(req,res)=>{
+  let db,tx=false;
+  try{
+    db=await pool.connect();const a=await contractsActor(req,db);if(!a)return res.sendStatus(401);
+    await db.query('BEGIN');tx=true;const d=await contractsDraftQuery(db,req.params.no,true);
+    if(!d||!contractsDraftOwner(a,d)||d.request_status!=='in_progress'||!['work','ret','signed','reg'].includes(d.data.flowStatus||'work'))return res.status(403).json({success:false,message:'Черновик недоступен для редактирования'});
+    let b=req.body||{},links=[];
+    if(b.signedPayload!==undefined){
+      const secret=String(process.env.CONTRACTS_GAS_SECRET||''),raw=b.signedPayload,sig=String(req.get('X-Contracts-Signature')||'');
+      if(secret.length<32||typeof raw!=='string'||! /^[a-f0-9]{64}$/.test(sig)||!crypto.timingSafeEqual(Buffer.from(sig,'hex'),crypto.createHmac('sha256',secret).update(raw,'utf8').digest()))return res.status(403).json({success:false,message:'Неверная подпись загрузки'});
+      b=JSON.parse(raw);if(b.login!==a.login||b.requestNo!==d.request_no||!Number.isFinite(Number(b.ts))||Math.abs(Date.now()-Number(b.ts))>300000)return res.status(403).json({success:false,message:'Подпись устарела'});
+      links=b.files;if(!Array.isArray(links)||links.length<1||links.length>20)return res.status(400).json({success:false,message:'Некорректный список файлов'});
+      let total=0;for(const f of links){if(!/^[A-Za-z0-9_-]{10,200}$/.test(String(f.driveId||''))||!Number.isSafeInteger(f.size)||f.size<=0||!String(f.name||'').trim()||(total+=f.size)>10*1024*1024)return res.status(400).json({success:false,message:'Некорректный файл или превышен лимит 10 МБ'});}
+    }
+    if(Number(b.revision)!==d.revision)return res.status(409).json({success:false,message:'Черновик изменился. Обновите страницу перед повторным сохранением.'});
+    if(['signed','reg'].includes(d.data.flowStatus)){
+      const op=b.data?.signingAction;
+      if(!links.length||!['finish','scan'].includes(op)|| (op==='finish'&&d.data.flowStatus!=='signed') || (op==='scan'&&d.data.flowStatus!=='reg'))return res.status(409).json({success:false,message:'Неверный этап загрузки подписанного экземпляра'});
+      if(links.some(f=>!String(f.name).toLowerCase().endsWith('.pdf')||f.generated))return res.status(400).json({success:false,message:'Загрузите подписанный PDF'});
+      const data={...d.data,files:[...(d.data.files||[])]},when=new Date().toISOString(),day=contractsSigningDay(),place=String(b.data?.origPlace||data.origPlace||'').trim().slice(0,1000);
+      if(data.way==='paper'&&!place)return res.status(400).json({success:false,message:'Укажите место хранения оригинала'});
+      const ver=1+Math.max(0,...data.files.map(f=>Number(f.ver)||0));let url='';
+      for(const f of links){url='https://drive.google.com/file/d/'+f.driveId+'/view';const q=await db.query('INSERT INTO contracts.request_files(request_id,file_type,file_name,file_url,uploaded_by) VALUES($1,$2,$3,$4,$5) RETURNING id',[d.request_id,'contract_signed',contractsDraftText(f.name,250),url,a.login]);data.files.push({name:contractsDraftText(f.name,250),fileId:String(q.rows[0].id),ver,who:a.full_name,date:day,note:'Подписанный всеми сторонами экземпляр',signed:true});}
+      data.needScan=false;data.origPlace=place;if(op==='finish')contractsFinishData(data,day);
+      data.hist=[...(data.hist||[]),when+' · '+a.full_name+': загружен подписанный экземпляр'+(op==='finish'?' — в реестр':'')];
+      await db.query(`UPDATE contracts.draft_documents SET data=$2::jsonb,original_location=$3,signed_file_url=$4,contractor_signed_at=COALESCE(contractor_signed_at,now()),registered_at=COALESCE(registered_at,now()),updated_at=now() WHERE id=$1`,[d.id,JSON.stringify(data),place,url]);
+      await db.query('COMMIT');tx=false;return res.json({success:true,draft:contractsDraftRecord({...d,data})});
+    }
+    const data=contractsDraftClean(b.data||{},d.data);
+    if(Object.hasOwn(b.data||{},'num')){const n=String(b.data.num??'').trim();if(!n||n.length>200)throw Object.assign(new Error('Введите номер договора (до 200 символов)'),{status:400});if(n!==data.num){await db.query('SELECT pg_advisory_xact_lock(872602)');if((await db.query("SELECT 1 FROM contracts.draft_documents WHERE id<>$1 AND lower(trim(data->>'num'))=lower($2) LIMIT 1",[d.id,n])).rowCount)throw Object.assign(new Error('Номер договора уже используется'),{status:409});data.num=n;delete data.uploadedRevision;delete data.generatedRevision;data.manualFileId=null;}}
+    if(Object.hasOwn(b.data||{},'approvers'))data.approvers=await contractsValidateApprovers(db,b.data.approvers,a.login);
+    if(links.length&&(!data.num||links.some(f=>! /\.(docx?|pdf)$/i.test(String(f.name))||f.generated)))throw Object.assign(new Error('Укажите номер и загрузите готовый Word или PDF'),{status:400});
+    const when=new Date();const today=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Almaty',year:'numeric',month:'2-digit',day:'2-digit'}).format(when);
+    const ver=1+Math.max(0,...(data.files||[]).map(f=>Number(f.ver)||0));
+    for(const f of links){const name=contractsDraftText(f.name,250);const q=await db.query('INSERT INTO contracts.request_files(request_id,file_type,file_name,file_url,uploaded_by) VALUES($1,$2,$3,$4,$5) RETURNING id',[d.request_id,'contract_version',name,'https://drive.google.com/file/d/'+f.driveId+'/view',a.login]);data.files.push({name,fileId:String(q.rows[0].id),ver,who:a.full_name,date:today,note:contractsDraftText(b.note,1000),doc:true,gen:f.generated===true});}
+    if(links.some(f=>f.generated===true))data.generatedRevision=d.revision+1;
+    if(links.length&&data.num){data.uploadedRevision=d.revision+1;data.manualFileId=data.files[data.files.length-1].fileId;}
+    data.hist=[...(data.hist||[]),today+' · '+a.full_name+': '+(links.length?'загружена версия файла v'+ver:'сохранены данные черновика')];
+    await db.query('UPDATE contracts.draft_documents SET data=$2::jsonb,revision=revision+1,updated_at=now() WHERE id=$1',[d.id,JSON.stringify(data)]);const out=await contractsDraftQuery(db,d.request_no);await contractsDraftSnapshot(db,out,a);
+    await db.query('COMMIT');tx=false;res.json({success:true,draft:contractsDraftRecord(out)});
+  }catch(e){console.error('CONTRACTS DRAFT SAVE',e);res.status(e.status||500).json({success:false,message:e.status?e.message:'Не удалось сохранить черновик'});}finally{if(db){if(tx)await db.query('ROLLBACK').catch(()=>{});db.release();}}
+});
+
+
+const contractsRoleNames={snab:'Руководитель снабжения',pto:'Руководитель ПТО',mech:'Главный механик',rp:'Руководитель проекта',fin:'Финансы',dirb:'Директор по строительству',acc:'Бухгалтерия'};
+const contractsSubjectCodes={sub:'SP',sup:'P',rent:'UT',transport:'UT',rentbare:'AT',kpt:'KP',prem:'AP',srv:'U',nontyp:''};
+const contractsObjectCodes={"01-М": "ZG", "02-М": "AGZ", "03-М": "KOK", "04-М": "ALM", "05-М": "ES", "06-Д": "UD", "07-М": "AR", "08-М": "KSAA", "09-М": "KSSH", "10-М": "KOG", "11-М": "KZ", "13-М": "EL", "14-М": "SUR", "18-М": "TBK", "19-М": "AKE", "25-С": "DOS", "30-Д": "BUL", "31-М": "JK", "32-М": "AB", "33-Д": "PAV", "34-Д": "АКК", "35-Д": "UZB", "36-М": "KEL", "37-Д": "MOR", "38-Д": "SHUСH", "39-Д": "OLP", "40-Д": "KAR", "41-Д": "SHID", "46-М": "JET-ALM", "47-М": "JET-KOK", "48-М": "JET-MU5+250", "50-М": "JET-KARG", "51-М": "JET-MOL", "52-М": "JET-KAR", "53-М": "JET-TAS", "54-М": "KON", "55-М": "SAR", "57-Д": "MAT", "59-Д": "ULG", "60-Д": "KAI", "61-Д": "JAL", "62-М": "OLTM", "63-Д": "AST-OR", "64-Д": "JET-HORG", "65-Д": "AST-KRG", "66-Д": "ASHK72", "67-М": "EMBA", "68-М": "ZHUS", "69-М": "ZHAL47", "70-М": "ZHAL48", "71-М": "ZHAL70,05", "72-Д": "SHID", "73-М": "KAIN", "74-М": "TALD", "75-М": "SHILY", "76-М": "SHAT", "77-М": "KZHYR", "78-Д": "URK", "79-М": "ASH", "80-Д": "KOS", "81-М": "TALG", "82-М": "TUR", "83-Д": "Ul-26K", "84-М": "RYS", "85-Д": "123МК", "АБЗ": "ABZ", "Офис": "OF", "72-М": "SHID"};
+function contractsWorkflowRoles(data){
+ const first={sup:'snab',sub:'pto',rent:'mech',transport:'mech',rentbare:'mech',kpt:'mech',srv:'rp',prem:null,nontyp:null}[data.type];
+ if(!Object.hasOwn(contractsSubjectCodes,data.type))throw Object.assign(new Error('Для этого типа договора маршрут не настроен'),{status:400});
+ return [...new Set([first,...((Number(data.advance)>0||Number(data.defer)>0)?['fin']:[]),'dirb','acc'].filter(Boolean))];
+}
+async function contractsRoute(db,data){
+ const selected=Array.isArray(data.approvers)?data.approvers:[{login:'k_marat'},{login:'a_zaitova'}];
+ const users=await contractsApprovalUsers(db);return selected.map(x=>{const u=users.find(y=>y.login===x.login);return {role:u?.role||'',name:'Согласование',login:u?.login||null,who:u?.name||x.name||x.login};});
+}
+
+app.post('/contracts/drafts/:no/number',async(req,res)=>{
+ let db,tx=false;
+ try{
+  db=await pool.connect();const a=await contractsActor(req,db);if(!a)return res.sendStatus(401);
+  await db.query('BEGIN');tx=true;const d=await contractsDraftQuery(db,req.params.no,true);
+  if(!d||!contractsDraftOwner(a,d)||d.request_status!=='in_progress'||!['work','ret'].includes(d.data.flowStatus||'work'))return res.status(403).json({success:false,message:'Нет доступа к нумерации'});
+  if(Number(req.body?.revision)!==d.revision)return res.status(409).json({success:false,message:'Редакция изменилась. Обновите страницу'});
+  if(d.data.num){await db.query('COMMIT');tx=false;return res.json({success:true,draft:contractsDraftRecord(d)});}
+  const data=contractsDraftClean(req.body?.data||{},d.data),code=data.numCode||contractsSubjectCodes[data.type],idx=contractsObjectCodes[data.obj];
+  if(!['SP','P','UT','AT','AO','A','AP','U','Z','KP','OH','M','D','S','ZHD'].includes(code)||!idx)return res.status(400).json({success:false,message:'Выберите шифр предмета; объект должен иметь утвержденный шифр'});
+  const day=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Almaty',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date()),year=Number(day.slice(0,4));
+  const n=(await db.query(`INSERT INTO contracts.number_counters(year,subject_code,last_no) VALUES($1,$2,1) ON CONFLICT(year,subject_code) DO UPDATE SET last_no=contracts.number_counters.last_no+1 RETURNING last_no`,[year,code])).rows[0].last_no;
+  data.num='SNS'+String(year).slice(2)+'-'+idx+'-'+code+'-'+n;data.numCode=code;
+  data.hist=[...(data.hist||[]),day+' · '+a.full_name+': зарезервирован номер '+data.num];
+  await db.query('UPDATE contracts.draft_documents SET data=$2::jsonb,revision=revision+1,updated_at=now() WHERE id=$1',[d.id,JSON.stringify(data)]);const updated=await contractsDraftQuery(db,d.request_no);await contractsDraftSnapshot(db,updated,a);
+  await db.query('COMMIT');tx=false;res.json({success:true,draft:contractsDraftRecord(updated)});
+ }catch(e){console.error('CONTRACTS NUMBER',e);res.status(e.status||500).json({success:false,message:e.status?e.message:'Не удалось присвоить номер договора'});}finally{if(db){if(tx)await db.query('ROLLBACK').catch(()=>{});db.release();}}
+});
+
+app.post('/contracts/drafts/:no/workflow',async(req,res)=>{
+ let db,tx=false;
+ try{
+  db=await pool.connect();const a=await contractsActor(req,db);if(!a)return res.status(401).json({success:false,message:'Войдите в систему'});
+  const b=req.body||{},action=String(b.action||''),comment=String(b.comment||'').trim();
+  if(!['send','approve','return','reject'].includes(action)||comment.length>4000||(['return','reject'].includes(action)&&!comment))return res.status(400).json({success:false,message:'Проверьте действие и комментарий'});
+  await db.query('BEGIN');tx=true;const d=await contractsDraftQuery(db,req.params.no,true);
+  if(!d||d.request_status!=='in_progress')return res.status(404).json({success:false,message:'Договор недоступен'});
+  if(Number(b.revision)!==d.revision)return res.status(409).json({success:false,message:'Редакция изменилась. Обновите страницу'});
+  const data={...d.data},state=data.flowStatus||'work',stamp=new Date().toISOString(),day=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Almaty',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+  if(action==='send'){
+   if(!contractsDraftOwner(a,d)||!['work','ret'].includes(state))return res.status(403).json({success:false,message:'Нет права отправки'});
+   if(!String(data.num||'').trim()||!data.manualFileId||!(data.files||[]).some(f=>f.doc&&String(f.fileId)===String(data.manualFileId)))return res.status(400).json({success:false,message:'Укажите номер и загрузите готовый договор'});
+   const selected=await contractsValidateApprovers(db,data.approvers||[{login:'k_marat'},{login:'a_zaitova'}],a.login);
+   if(b.data?.approvers){const sent=await contractsValidateApprovers(db,b.data.approvers,a.login);if(JSON.stringify(sent.map(x=>x.login))!==JSON.stringify(selected.map(x=>x.login)))return res.status(409).json({success:false,message:'Сначала сохраните список согласующих'});}
+   data.approvers=selected;
+   const route=await contractsRoute(db,data),missing=route.filter(x=>!x.login);
+   if(missing.length)return res.status(409).json({success:false,message:'Не определены согласующие: '+missing.map(x=>x.name+' ('+x.who+')').join(', ')});
+   if(route.some(x=>x.login===a.login))return res.status(409).json({success:false,message:'Юрист не может согласовывать собственный договор на другом этапе'});
+   if((await db.query('SELECT 1 FROM contracts.draft_approvals WHERE draft_id=$1 AND revision=$2',[d.id,d.revision])).rowCount)return res.status(409).json({success:false,message:'Для повторной отправки сформируйте новую редакцию'});
+   data.flowSteps=[];
+   for(let i=0;i<route.length;i++){const {login,role,name,who}=route[i];await db.query('INSERT INTO contracts.draft_approvals(draft_id,revision,step_no,role_code,approver_login,status,started_at) VALUES($1,$2,$3,$4,$5,$6,$7)',[d.id,d.revision,i+1,role,login,i===0?'pending':'waiting',i===0?stamp:null]);data.flowSteps.push({name,who,login,kind:'appr',st:i===0?'cur':'wait',since:i===0?day:'',lim:1,note:''});}
+   data.flowStatus='appr';delete data.pilot;
+  }else{
+   if(state!=='appr')return res.status(409).json({success:false,message:'Договор не на согласовании'});
+   const p=(await db.query("SELECT * FROM contracts.draft_approvals WHERE draft_id=$1 AND revision=$2 AND status='pending' FOR UPDATE",[d.id,d.revision])).rows[0];
+   if(!p||p.approver_login!==a.login||p.role_code!==a.role_contracts)return res.status(403).json({success:false,message:'Сейчас решение ожидается от другого сотрудника'});
+   const st={approve:'approved',return:'returned',reject:'rejected'}[action];
+   await db.query('UPDATE contracts.draft_approvals SET status=$2,comment=$3,decided_at=now() WHERE id=$1',[p.id,st,comment]);
+   const step=data.flowSteps[p.step_no-1];step.st={approve:'done',return:'ret',reject:'rej'}[action];step.date=day;step.decidedAt=(await db.query('SELECT decided_at FROM contracts.draft_approvals WHERE id=$1',[p.id])).rows[0].decided_at;step.note=comment;
+   if(action==='approve'){
+    const next=(await db.query("SELECT * FROM contracts.draft_approvals WHERE draft_id=$1 AND revision=$2 AND status='waiting' ORDER BY step_no LIMIT 1",[d.id,d.revision])).rows[0];
+    if(next){await db.query("UPDATE contracts.draft_approvals SET status='pending',started_at=now() WHERE id=$1",[next.id]);data.flowSteps[next.step_no-1].st='cur';data.flowSteps[next.step_no-1].since=day;}else {data.flowStatus='agreed';data.stamp={code:crypto.randomBytes(6).toString('hex').toUpperCase(),date:day};}
+   }else{data.flowStatus=action==='return'?'ret':'rejected';await db.query("UPDATE contracts.draft_approvals SET status='cancelled' WHERE draft_id=$1 AND revision=$2 AND status='waiting'",[d.id,d.revision]);}
+  }
+  data.hist=[...(data.hist||[]),stamp+' · '+a.full_name+': '+({send:'отправил на согласование',approve:'согласовал',return:'вернул на доработку',reject:'отклонил'})[action]+(comment?' — '+comment:'')];
+  await db.query('UPDATE contracts.draft_documents SET data=$2::jsonb,updated_at=now() WHERE id=$1',[d.id,JSON.stringify(data)]);
+  await db.query('COMMIT');tx=false;res.json({success:true,draft:contractsDraftRecord({...d,data})});
+ }catch(e){console.error('CONTRACTS WORKFLOW',e);res.status(e.status||500).json({success:false,message:e.status?e.message:'Ошибка согласования. Проверьте Render Logs'});}finally{if(db){if(tx)await db.query('ROLLBACK').catch(()=>{});db.release();}}
+});
+
+
+function contractsSigningDay(){return new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Almaty',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());}
+function contractsFinishData(data,day){data.flowStatus='reg';data.date=data.date||day;data.until=data.until||data.term||'';data.exec='Действует';data.signType=data.way;}
+app.post('/contracts/drafts/:no/signing',async(req,res)=>{
+ let db,tx=false;
+ try{
+  db=await pool.connect();const a=await contractsActor(req,db);if(!a)return res.sendStatus(401);
+  await db.query('BEGIN');tx=true;const d=await contractsDraftQuery(db,req.params.no,true),b=req.body||{};
+  if(!d||d.request_status!=='in_progress')return res.status(404).json({success:false,message:'Договор не найден'});
+  if(Number(b.revision)!==d.revision)return res.status(409).json({success:false,message:'Редакция изменилась. Обновите страницу'});
+  const data={...d.data},st=data.flowStatus,owner=contractsDraftOwner(a,d),day=contractsSigningDay(),now=new Date().toISOString();let label='';
+  if(b.action==='dispatch'){
+   if(!owner||st!=='agreed'||!data.stamp?.code||!data.num)return res.status(403).json({success:false,message:'Договор не готов к передаче на подпись'});
+   const way=b.way,no=String(b.dlNo||'').trim().slice(0,1000),why=String(b.paperWhy||'').trim().slice(0,1000);
+   if(!['doclog','paper'].includes(way)||(way==='doclog'&&!no)||(way==='paper'&&!why))return res.status(400).json({success:false,message:'Укажите номер/ссылку Документолога или причину бумажного подписания'});
+   const directors=(await db.query("SELECT login,concat_ws(' ',last_name,first_name,middle_name) AS name FROM public.users WHERE is_active=true AND role_contracts='dir' ORDER BY login")).rows;
+   if(directors.length!==1)return res.status(409).json({success:false,message:'Назначьте одного управляющего директора с ролью dir'});
+   const dir=directors[0];data.signerLogin=dir.login;data.way=way;data.signType=way;data.dlNo=way==='doclog'?no:'';data.paperWhy=way==='paper'?why:'';data.flowStatus='sign';data.sentForSignatureAt=now;
+   data.flowSteps=[...(data.flowSteps||[]).filter(x=>x.kind!=='sign'),{kind:'sign',name:way==='paper'?'Подписание на бумаге — управляющий директор':'Подписание в Документологе — управляющий директор',who:dir.name,login:dir.login,st:'cur',since:day,startedAt:now,lim:3,note:''}];
+   label=way==='paper'?'передан директору на бумаге — '+why:'отправлен на подпись в Документологе — '+no;
+   await db.query('UPDATE contracts.draft_documents SET signing_method=$2,documentolog_no=$3,paper_reason=$4,sent_for_signature_at=now() WHERE id=$1',[d.id,way,data.dlNo,data.paperWhy]);
+  }else if(b.action==='markSigned'){
+   if(st!=='sign'||!(owner||(a.role_contracts==='dir'&&a.login===data.signerLogin)))return res.status(403).json({success:false,message:'Нет права подтвердить подпись'});
+   const step=(data.flowSteps||[]).find(x=>x.kind==='sign'&&x.st==='cur');if(!step)return res.status(409).json({success:false,message:'Нет активного этапа подписания'});
+   step.st='done';step.date=day;step.decidedAt=now;step.note=owner?'Подписание подтверждено юристом':'Подписание подтверждено директором';data.flowStatus='signed';data.directorSignedAt=now;data.directorSignedBy=a.login;
+   label=step.note+' — ждём контрагента';await db.query('UPDATE contracts.draft_documents SET director_signed_at=now(),director_signed_by=$2 WHERE id=$1',[d.id,a.login]);
+  }else if(b.action==='finish'){
+   if(!owner||st!=='signed')return res.status(403).json({success:false,message:'Сначала подтвердите подписание директором'});
+   const place=String(b.origPlace||'').trim().slice(0,1000);if(data.way==='paper'&&!place)return res.status(400).json({success:false,message:'Укажите место хранения оригинала'});
+   data.origPlace=place;contractsFinishData(data,day);data.needScan=!(data.files||[]).some(f=>f.signed);label='Подписан всеми сторонами — в реестр'+(data.needScan?' (без подписанного файла)':'');
+   await db.query('UPDATE contracts.draft_documents SET contractor_signed_at=now(),registered_at=now(),original_location=$2 WHERE id=$1',[d.id,place]);
+  }else return res.status(400).json({success:false,message:'Неизвестное действие'});
+  data.hist=[...(data.hist||[]),now+' · '+a.full_name+': '+label];await db.query('UPDATE contracts.draft_documents SET data=$2::jsonb,updated_at=now() WHERE id=$1',[d.id,JSON.stringify(data)]);
+  await db.query('COMMIT');tx=false;res.json({success:true,draft:contractsDraftRecord({...d,data})});
+ }catch(e){console.error('CONTRACTS SIGNING',e);res.status(500).json({success:false,message:'Ошибка подписания. Проверьте Render Logs'});}finally{if(db){if(tx)await db.query('ROLLBACK').catch(()=>{});db.release();}}
+});
+
+// HR timesheet SQL: authenticated GAS gateway; no legacy imports.
+const hrSqlFail=(m,status=400)=>{const e=new Error(m);e.hrStatus=status;throw e;};
+const hrSqlToday=()=>{const x=Object.fromEntries(new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Almaty',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date()).map(x=>[x.type,x.value]));return x.year+'-'+x.month+'-'+x.day;};
+const hrSqlNameKey=s=>String(s||'').toLowerCase().replace(/ё/g,'е').replace(/[a-z]/g,c=>({a:'а',b:'в',c:'с',e:'е',h:'н',k:'к',m:'м',o:'о',p:'р',t:'т',x:'х',y:'у'})[c]||c).replace(/[.\s\u00a0\u200b\u200c\u200d-]/g,'');
+const hrSqlMonth=m=>{m=String(m||'');if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(m))hrSqlFail('Неверный месяц');return m;};
+const hrSqlDate=d=>{d=String(d||'');if(!/^\d{4}-\d{2}-\d{2}$/.test(d)||!Number.isFinite(Date.parse(d))||new Date(d).toISOString().slice(0,10)!==d)hrSqlFail('Неверная дата');return d;};
+const hrSqlShift=(d,n)=>{const x=new Date(d+'T12:00:00Z');x.setUTCDate(x.getUTCDate()+n);return x.toISOString().slice(0,10)};
+const hrSqlDays=m=>new Date(Date.UTC(+m.slice(0,4),+m.slice(5),0)).getUTCDate();
+const hrSqlNorm=s=>String(s||'').trim().toLowerCase();
+// Календарь обязательных отметок HR. Все дни доступны для ввода, включая выходные; незаполненные выходные по графику не блокируют отправку.
+function hrSapaCompany(value){
+ return String(value||'').trim().toLowerCase().replace(/[«»"“”]/g,'').replace(/^тоо\s+/,'').replace(/\s+/g,' ').trim()==='sapa asphalt';
+}
+function hrSapaSaturdayException(fio){
+ const words=String(fio||'').toLowerCase().replace(/ё/g,'е').match(/\p{L}+/gu)||[];
+ const excluded=new Map([['касенов','ее'],['ситняковский','оа'],['сулейменов','жм'],['аканов','нб'],['төлеухан','аа']]);
+ for(const [surname,initials] of excluded){
+  let rest;
+  if(words[0]===surname)rest=words.slice(1);
+  else if(words.at(-1)===surname)rest=words.slice(0,-1);
+  else continue;
+  const actual=rest.length===1&&rest[0].length===2?rest[0]:rest.slice(0,2).map(x=>x[0]).join('');
+  if(actual===initials)return true;
+ }
+ return false;
+}
+function hrSqlIsWorkingDay(t,e,date){
+ const day=new Date(date+'T12:00:00Z').getUTCDay();
+ const type=hrSqlNorm(e?.td||t?.td_type);
+ const group=hrSqlNorm(e?.grp||t?.group_name);
+ // Sapa asphalt: суббота обязательна по графику, кроме указанных сотрудников; ввод возможен у всех.
+ if(day===6&&hrSapaCompany(e?.org||t?.legal_entity))return !hrSapaSaturdayException(e?.fio);
+ if(type==='гпх')return true;
+ return day!==0&&(day!==6||group==='производство');
+}
+function hrSqlEditable(m,today){let out={};if(m==='2026-12'&&today.startsWith(m)){for(let d=1;d<=+today.slice(-2);d++)out[m+'-'+String(d).padStart(2,'0')]=true;return out;}for(let i=0;i<3;i++){let d=hrSqlShift(today,-i);if(d.startsWith(m))out[d]=true;}if(+today.slice(-2)<=3){let d=hrSqlShift(today.slice(0,7)+'-01',-1);if(d.startsWith(m))out[d]=true;}return out;}
+async function hrSqlTemplates(db){return (await db.query(`SELECT t.*,coalesce((SELECT jsonb_agg(jsonb_build_object('id',e.id,'fio',e.fio,'org',e.legal_entity,'grp',e.group_name,'td',e.td_type) ORDER BY te.sort_order NULLS LAST,e.fio,e.id) FROM hr.template_employees te JOIN hr.employees e ON e.id=te.employee_id WHERE te.template_id=t.id),'[]'::jsonb) people FROM hr.templates t WHERE active IS TRUE ORDER BY name,id`)).rows.map(t=>({...t,id:Number(t.id),employee_count:t.people.length,approvers:t.signers||[]}));}
+// Для ТД увольнение — У, для ГПХ расторжение — РД.
+function hrSqlTerminationCode(td){
+ const type=hrSqlNorm(td);
+ return type==='тд'?'У':type==='гпх'?'РД':'';
+}
+// Состав конкретного месяца отделён от действующего состава шаблона.
+function hrSqlRoster(t,d,m=d?.month_key){
+ const people=Array.isArray(d?.employee_roster)?d.employee_roster:t.people;
+ if(!m)return people;
+ return people.flatMap(person=>{
+  const {termination_date:_derivedDate,...e}=person;
+  const rd=t.terminationDates?.get(String(e.id));
+  if(!rd||!hrSqlTerminationCode(e.td))return [e];
+  if(rd.slice(0,7)<m)return [];
+  return [rd.slice(0,7)===m?{...e,termination_date:rd}:e];
+ });
+}
+// Дата увольнения/расторжения действует только в рамках этого шаблона.
+async function hrSqlLoadTerminations(db,templates){
+ // Старый код У означал учебный отпуск. Без миграции его нельзя считать увольнением.
+ const migrationTable=(await db.query("SELECT to_regclass('hr.timesheet_code_migrations') IS NOT NULL AS present")).rows[0]?.present;
+ if(!migrationTable||!(await db.query("SELECT 1 FROM hr.timesheet_code_migrations WHERE migration_key='td_u_educational_leave_to_uo_v1'")).rowCount)
+   hrSqlFail('Сначала выполните миграцию прежнего кода У в УО (migrate_TD_U_to_UO.sql).',409);
+ const byId=new Map(templates.map(t=>[String(t.id),t]));
+ const result=await db.query(`SELECT ts.template_id,td.employee_id,to_char(min(td.work_date),'YYYY-MM-DD') AS rd
+ FROM hr.timesheet_days td JOIN hr.timesheets ts ON ts.id=td.timesheet_id
+ JOIN hr.employees e ON e.id=td.employee_id
+ WHERE (upper(trim(e.td_type))='ТД' AND td.day_code='У')
+ OR (upper(trim(e.td_type))='ГПХ' AND td.day_code='РД')
+ GROUP BY ts.template_id,td.employee_id`);
+ for(const x of result.rows){const t=byId.get(String(x.template_id));if(t)(t.terminationDates??=new Map()).set(String(x.employee_id),x.rd);}
+}
+// Проверяем конечное состояние отметок до записи. Ранее сохранённые дни и начисления не стираем.
+async function hrSqlValidateTerminations(db,t,changes){
+ const affected=changes.filter(c=>hrSqlTerminationCode(c.e.td));
+ if(!affected.length)return;
+ const ids=[...new Set(affected.map(c=>String(c.e.id)))];
+ const records=(await db.query(`SELECT td.employee_id,to_char(td.work_date,'YYYY-MM-DD') AS day,td.day_code FROM hr.timesheet_days td
+ JOIN hr.timesheets ts ON ts.id=td.timesheet_id WHERE ts.template_id=$1 AND td.employee_id=ANY($2::bigint[])`,[t.id,ids])).rows;
+ const byId=new Map(ids.map(id=>[id,new Map()]));
+ for(const r of records)byId.get(String(r.employee_id))?.set(r.day,r.day_code);
+ for(const c of affected)byId.get(String(c.e.id)).set(c.date,c.code);
+ for(const [id,days] of byId){
+  const employee=affected.find(c=>String(c.e.id)===id).e,marker=hrSqlTerminationCode(employee.td);
+  const rd=[...days].filter(([,code])=>code===marker).map(([date])=>date).sort();
+  if(rd.length>1)hrSqlFail('У сотрудника может быть только одна отметка '+marker+'.');
+  if(!rd.length)continue;
+  const termination=rd[0];
+  if([...days].some(([date,code])=>date>termination&&String(code||'').trim()))hrSqlFail(employee.fio+': после '+marker+' '+termination+' имеются отметки. Проверьте эти дни; данные не удалены.');
+  const pay=await db.query(`SELECT 1 FROM hr.timesheet_payments p JOIN hr.timesheets ts ON ts.id=p.timesheet_id
+    WHERE ts.template_id=$1 AND p.employee_id=$2 AND ts.month>=($3::date+interval '1 month') LIMIT 1`,[t.id,id,termination.slice(0,7)+'-01']);
+  if(pay.rowCount)hrSqlFail(employee.fio+': после месяца '+marker+' имеются записи начислений. Проверьте их перед сохранением.');
+ }
+}
+function hrSqlMergeCurrentRoster(oldPeople,nextPeople,hasData){
+ const next=new Map(nextPeople.map(e=>[String(e.id),e]));
+ const people=[];let retained=0,removed=0;
+ for(const e of oldPeople){
+  const key=String(e.id);
+  if(next.has(key)){people.push({...next.get(key),input_locked:false});next.delete(key);}
+  else if(hasData.has(key)){people.push({...e,input_locked:true});retained++;}
+  else removed++;
+ }
+ people.push(...next.values());
+ return {people,retained,removed};
+}
+async function hrSqlDocs(db){return (await db.query(`SELECT *,to_char(month,'YYYY-MM') AS month_key FROM hr.timesheets`)).rows;}
+async function hrSqlHistory(db,d){if(!d)return [];return (await db.query(`SELECT fio,login,action,comment,to_char(created_at AT TIME ZONE 'Asia/Almaty','DD.MM.YYYY HH24:MI') at FROM hr.approval_history WHERE timesheet_id=$1 AND revision=$2 ORDER BY id`,[d.id,d.revision])).rows;}
+async function hrSqlDoc(db,t,m,d,l){let status=d?.status||'Черновик',history=await hrSqlHistory(db,d),signed=new Set(history.filter(x=>['Согласовано','Утверждено','Ответственный отправил','Автосогласование ответственного'].includes(x.action)).map(x=>x.login));let signers=(d?.signers||[]).map(s=>({...s,approved:signed.has(s.login)}));let step=status==='Черновик'?0:status==='Возвращено'?-1:status==='Утверждено'?4:signers.some(s=>s.step===1&&!s.approved)?1:signers.some(s=>s.step===2&&!s.approved)?2:3;let can_act=status==='На согласовании'&&signers.some(s=>s.login===l&&s.step===step&&!s.approved);let kedo=null;if(d?.id&&status==='Утверждено'){kedo=(await db.query('SELECT state,document_id,error,file_url FROM hr.kedo_timesheet_jobs WHERE timesheet_id=$1 AND revision=$2',[d.id,d.revision])).rows[0]||null;}return {kedo,id:t.id,month:m,name:t.name,object:t.object,org:t.legal_entity,group:t.group_name,type:t.td_type,responsible:t.responsible_login,status,step,signers,history,can_act,can_return:can_act,reason:d?.return_reason||'',revision:d?.revision||1,approval_label:step===4?'Утверждено':step===3?'Ожидает утверждения':status};}
+const hrSqlOwner=(t,l)=>l==='h_r'||hrSqlNorm(t.responsible_login)===l;
+// Дополнительный согласующий видит назначенный табель независимо от статуса.
+function hrSqlExtraVisible(t,x,l,logins={}){
+  if(!l)return false;
+  // После отправки сохраняем доступ участникам зафиксированного маршрута.
+  if((x.signers||[]).some(s=>s.step===2&&hrSqlNorm(s.login)===l))return true;
+  // До отправки логин определяем по справочнику ТабельЛогиныСогласующих.
+  return (t.signers||[]).some(s=>{
+    if(s.role!=='Дополнительный согласующий')return false;
+    const login=logins?.[hrSqlNameKey(s.fio)]||logins?.[hrSqlNameKey(s.short_name)];
+    return !!login&&hrSqlNorm(login)===l;
+  });
+}
+// Общая история комментариев: только текущие участники данного шаблона и HR.
+function hrSqlCommentVisible(t,l,logins={}){
+  if(!t||!l)return false;
+  if(hrSqlOwner(t,l))return true;
+  return (t.signers||[]).some(s=>{
+    if(!['Ответственное лицо','Дополнительный согласующий'].includes(s.role))return false;
+    const login=logins?.[hrSqlNameKey(s.fio)]||logins?.[hrSqlNameKey(s.short_name)];
+    return !!login&&hrSqlNorm(login)===l;
+  });
+}
+const hrSqlVisible=(t,x,l,logins)=>hrSqlOwner(t,l)||(l==='k_ermek'&&(x.step===3||x.step===4))||hrSqlExtraVisible(t,x,l,logins);
+// Мониторинг заполнения: права только HR, назначенные ответственные и дополнительные согласующие.
+function hrSqlMonitorStartMonth(t,ds,cur){
+ let created='';
+ if(t.created_at){const date=new Date(t.created_at);if(!Number.isNaN(date.getTime())){const v=Object.fromEntries(new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Almaty',year:'numeric',month:'2-digit'}).formatToParts(date).map(x=>[x.type,x.value]));created=v.year+'-'+v.month;}}
+ return [created,...ds.map(d=>d.month_key),cur].filter(x=>/^\d{4}-\d{2}$/.test(x)&&x<=cur).sort()[0]||cur;
+}
+function hrSqlMonitorMonths(t,ds,cur){
+ const start=hrSqlMonitorStartMonth(t,ds,cur),months=[];
+ let m=start;
+ while(m<=cur){months.push(m);const [y,n]=m.split('-').map(Number);m=n===12?String(y+1)+'-01':String(y)+'-'+String(n+1).padStart(2,'0');}
+ return months;
+}
+function hrSqlMonitorDeadline(m){return m+'-'+String(hrSqlDays(m)).padStart(2,'0');}
+async function hrSqlMonitor(db,templates,docs,today,cur,l,logins){
+ const permitted=templates.filter(t=>hrSqlOwner(t,l)||hrSqlExtraVisible(t,{signers:[]},l,logins)||
+   (t.signers||[]).some(s=>s.role==='Ответственное лицо'&&hrSqlNorm(logins?.[hrSqlNameKey(s.fio)]||logins?.[hrSqlNameKey(s.short_name)])===l));
+ const eligible=l==='h_r'||permitted.length>0;
+ const yesterday=hrSqlShift(today,-1),ym=yesterday.slice(0,7),alerts=[];
+ if(!eligible)return {ok:true,eligible:false,today,yesterday,alerts,count:0};
+ const ids=permitted.map(t=>t.id);
+ const filled=new Set((ids.length?(await db.query(`SELECT ts.template_id,td.employee_id FROM hr.timesheet_days td
+  JOIN hr.timesheets ts ON ts.id=td.timesheet_id WHERE td.work_date=$1::date AND ts.template_id=ANY($2::bigint[])`,[yesterday,ids])).rows:[]).map(x=>String(x.template_id)+'|'+String(x.employee_id)));
+ for(const t of permitted){
+  const ds=docs.filter(d=>Number(d.template_id)===t.id);
+  const base={id:t.id,name:t.name,object:t.object,org:t.legal_entity,type:t.td_type,responsible:t.responsible_login};
+  const months=hrSqlMonitorMonths(t,ds,cur);
+  if(months.includes(ym)){
+   const d=ds.find(x=>x.month_key===ym);
+   const missing=hrSqlRoster(t,d,ym).filter(e=>!e.input_locked&&(!e.termination_date||yesterday<=e.termination_date)&&hrSqlIsWorkingDay(t,e,yesterday)&&!filled.has(String(t.id)+'|'+String(e.id))).map(e=>e.fio);
+   if(missing.length)alerts.push({...base,kind:'missing',month:ym,date:yesterday,missing_count:missing.length,employees:missing,status:d?.status||'Черновик'});
+  }
+  for(const m of months){
+   const deadline=hrSqlMonitorDeadline(m);if(today<deadline)continue;
+   const d=ds.find(x=>x.month_key===m),status=d?.status||'Черновик';
+   if(!['Черновик','Возвращено'].includes(status)||!hrSqlRoster(t,d,m).length)continue;
+   alerts.push({...base,kind:today>deadline?'overdue':'due',month:m,date:deadline,status,returned:status==='Возвращено'});
+  }
+ }
+ const order={overdue:0,due:1,missing:2};
+ alerts.sort((a,b)=>order[a.kind]-order[b.kind]||b.date.localeCompare(a.date)||a.name.localeCompare(b.name,'ru'));
+ return {ok:true,eligible,today,yesterday,alerts,count:alerts.length};
+}
+async function hrSqlPending(db){return (await db.query(`SELECT id,template_id,template_name,object,coalesce(requester_login,requested_by) requester_login,to_char(date_from,'YYYY-MM-DD') date_from,to_char(date_to,'YYYY-MM-DD') date_to,reason,status FROM hr.access_requests WHERE status='Новый' ORDER BY id`)).rows;}
+async function hrSqlGrants(db,t,l,m,today){let rows=(await db.query(`SELECT id,to_char(date_from,'YYYY-MM-DD') date_from,to_char(date_to,'YYYY-MM-DD') date_to,to_char(deadline AT TIME ZONE 'Asia/Almaty','DD.MM.YYYY HH24:MI') deadline FROM hr.access_requests WHERE template_id=$1 AND coalesce(requester_login,requested_by)=$2 AND status='Разрешено' AND deadline>=now()`,[t.id,l])).rows;let dates={};for(let i=1;i<=hrSqlDays(m);i++){let d=m+'-'+String(i).padStart(2,'0');if(d<=today&&rows.some(r=>d>=r.date_from&&d<=r.date_to))dates[d]=true;}return {dates,grants:rows};}
+async function hrSqlCells(db,d){if(!d)return [];return (await db.query(`SELECT *,to_char(work_date,'YYYY-MM-DD') AS "day" FROM hr.timesheet_days WHERE timesheet_id=$1`,[d.id])).rows;}
+async function hrSqlCompleteness(db,t,m,d){let cells=await hrSqlCells(db,d),set=new Set(cells.map(x=>x.employee_id+'|'+x.day)),missing=[],total=0;for(const e of hrSqlRoster(t,d,m))for(let i=1;i<=hrSqlDays(m);i++){let date=m+'-'+String(i).padStart(2,'0');if(e.termination_date&&date>e.termination_date)continue;const filled=set.has(e.id+'|'+date);if((!hrSqlIsWorkingDay(t,e,date)||e.input_locked===true)&&!filled)continue;total++;if(!filled)missing.push(e.fio+' — '+date);}return {ok:!missing.length&&total>0,total,filled:total-missing.length,missing_count:missing.length,duplicate_count:0,examples:missing.slice(0,12),duplicate_examples:[]};}
+async function hrSqlEnsure(db,t,m,l){return (await db.query(`INSERT INTO hr.timesheets(template_id,month,created_by,status) VALUES($1,$2::date,$3,'Черновик') ON CONFLICT(template_id,month) DO UPDATE SET updated_at=now() RETURNING *`,[t.id,m+'-01',l])).rows[0];}
+// Restored legacy timesheet calculation rules (08.12.2026).
+function TSR_getHoursByTypeAndLetter_(typeValue, letterValue, digitValue) {
+  const type = String(typeValue || '').trim().toUpperCase();
+  const letter = String(letterValue || '').trim().toUpperCase();
+  if (type === 'ГПХ') return letter === 'Я' ? (Number(digitValue) || 0) : 0;
+  const map = {'2':2,'4':4,'5':5,'7':7,'8':8,'Н':0,'Б':0,'ПУСТО':0,'А':0,'О':0,'БС':0,'Р':0,'В':0,'К':8,'П':0,'У':0,'УО':0,'ВК':0,'ПК':0,'РВ*1,5':12,'РП*1,5':12,'РВК*1,5':12,'РПК*1,5':12};
+  return Object.prototype.hasOwnProperty.call(map,letter) ? map[letter] : 0;
+}
+function TSR_getDisplayByTypeAndLetter_(typeValue, letterValue, digitValue) {
+  const type = String(typeValue || '').trim().toUpperCase();
+  const letter = String(letterValue || '').trim().toUpperCase();
+  const digit = String(digitValue || '').trim();
+  if (!letter) return '';
+  if (type === 'ГПХ') {
+    if (letter === 'Я') return ['2','4'].includes(digit) ? digit : (digit ? 'Я\n'+digit : 'Я');
+    const map = {'РД':'РД','Н':'Н','Б':'0','ПУСТО':'Пусто','А':'0','О':'0','БС':'0','Р':'0','В':'В','8':'0','К':'0','П':'П','У':'0','ВК':'0','ПК':'0','РВ*1,5':'0','РП*1,5':'0','РВК*1,5':'0','РПК*1,5':'0'};
+    return Object.prototype.hasOwnProperty.call(map,letter) ? map[letter] : '';
+  }
+  if (letter === 'ПУСТО') return 'Пусто';
+  return ['2','4','5','7','8','Н','Б','А','О','БС','Р','В','К','П','У','УО','ВК','ПК','РВ*1,5','РП*1,5','РВК*1,5','РПК*1,5'].includes(letter) ? letter : '';
+}
+function hrSqlCode(td,c){const g=td==='ГПХ';const allowed=g?['2','4','10','11','РД','В','П']:['Н','Б','У','А','О','БС','Р','В','2','4','5','7','8','К','П','УО','ВК','ПК','РВ*1,5','РП*1,5','РВК*1,5','РПК*1,5'];if(!allowed.includes(c))hrSqlFail('Недопустимый код: '+c);return g&&['2','4','10','11'].includes(c)?['Я',c]:[c,c];}
+async function hrSqlReport(db,t,m,d){let cells=await hrSqlCells(db,d),pay=d?(await db.query('SELECT * FROM hr.timesheet_payments WHERE timesheet_id=$1',[d.id])).rows:[];let rows=hrSqlRoster(t,d,m).map(e=>{let p=pay.find(x=>String(x.employee_id)===String(e.id))||{},r={fio:e.fio,input_locked:e.input_locked===true,termination_date:e.termination_date||null,position:e.position||'',org:e.org,group:e.grp,type:e.td,object:t.object,month:m,days:{},totalDays:0,totalHours:0,totalDays1:0,totalDays2:0,totalHours1:0,totalHours2:0,payDog:Number(p.pay_dog)||0,reward:Number(p.reward)||0,payout:Number(p.payout)||0,komandDays:0,vacationDays:0,unpaidDays:0,sickDays:0,progulDays:0};for(const c of cells.filter(x=>String(x.employee_id)===String(e.id))){let n=+c.day.slice(-2),letter=c.letter||c.day_code,digit=c.digit||c.day_code,h=TSR_getHoursByTypeAndLetter_(e.td,letter,digit),worked=e.td==='ГПХ'?letter==='Я'&&h>0:['2','4','5','7','8','К','РВ*1,5','РП*1,5','РВК*1,5','РПК*1,5'].includes(letter),half=n<=15?1:2;r.days[n]={letter,digit,type:e.td,code:c.day_code,display:TSR_getDisplayByTypeAndLetter_(e.td,letter,digit)};r.totalHours+=h;r['totalHours'+half]+=h;if(worked){r.totalDays++;r['totalDays'+half]++;}let stat={К:'komandDays',О:'vacationDays',БС:'unpaidDays',Б:'sickDays',П:'progulDays'}[letter];if(stat&&e.td==='ТД')r[stat]++;}return r;});return {rows,monthLabel:m,daysInMonth:hrSqlDays(m),object:t.object,org:t.legal_entity,group:t.group_name,type:t.td_type};}
+async function hrSqlLog(db,d,s,action,comment){await db.query('INSERT INTO hr.approval_history(timesheet_id,revision,stage,login,fio,action,comment) VALUES($1,$2,$3,$4,$5,$6,$7)',[d.id,d.revision,String(s.step??''),s.login,s.fio,action,comment||'']);}
+app.post('/hr/timesheet/v2',async(req,res)=>{let db;try{const key=process.env.HR_API_KEY||'',got=String(req.get('X-HR-API-KEY')||'');if(key.length<24||Buffer.byteLength(got)!==Buffer.byteLength(key)||!crypto.timingSafeEqual(Buffer.from(key),Buffer.from(got)))hrSqlFail('Нет доступа',403);db=await pool.connect();const u=await getAuthenticatedFtUser(req,db);if(!u)hrSqlFail('Войдите заново',401);let l=hrSqlNorm(u.login),{op,p={},refs={}}=req.body||{};if(p.login&&hrSqlNorm(p.login)!==l)hrSqlFail('Другой пользователь',403);if(op==='verifyRefs'){if(['hrSetupInitApproversV4','hrSetupSaveApproversV4','hrSetupUpdateApproversV4'].includes(p.target)&&l!=='h_r')hrSqlFail('Только HR',403);if(p.target==='hrWFSubmitV5'&&l!=='h_r'&&!(await db.query('SELECT 1 FROM hr.templates WHERE id=$1 AND active IS TRUE AND lower(trim(responsible_login))=$2',[Number(p.id)||0,l])).rowCount)hrSqlFail('Нет доступа',403);return res.json({ok:true});}await db.query('BEGIN');await db.query('SELECT pg_advisory_xact_lock(872609)');let templates=await hrSqlTemplates(db),docs=await hrSqlDocs(db),today=hrSqlToday(),cur=today.slice(0,7),t=templates.find(x=>x.id===Number(p.id||p.template_id)),m=p.month?hrSqlMonth(p.month):cur,d=t&&docs.find(x=>Number(x.template_id)===t.id&&x.month_key===m),out;
+await hrSqlLoadTerminations(db,templates);
+// Должности из СПР: только отображение, без изменения состава/истории табеля.
+if(['hrInputLoadTemplate','getTimeSheetData','hrGeneralLoadV1','hrSetupGetApproversV4','hrSetupUpdateApproversV4','hrWFDecisionV5'].includes(op)&&Array.isArray(refs.employees)){
+ const employeeKey=e=>JSON.stringify([e.fio,e.org,e.grp,e.td].map(v=>String(v??'').trim()));
+ const positions=new Map(), ambiguous=new Set();
+ for(const e of refs.employees){const k=employeeKey(e),v=String(e.position??'').trim();if(positions.has(k)&&positions.get(k)!==v)ambiguous.add(k);else positions.set(k,v);}
+ for(const template of templates)for(const e of template.people){const k=employeeKey(e);e.position=ambiguous.has(k)?'':(positions.get(k)||'');}
+ for(const doc of docs)if(Array.isArray(doc.employee_roster))for(const e of doc.employee_roster){const k=employeeKey(e);if(!e.position&&!ambiguous.has(k)&&positions.has(k))e.position=positions.get(k);}
+}
+const hr=()=>{if(l!=='h_r')hrSqlFail('Только HR',403)};const owner=()=>{if(!t||!hrSqlOwner(t,l))hrSqlFail('Нет доступа к табелю',403)};const visible=async()=>{if(!t)hrSqlFail('Табель не найден',404);let x=await hrSqlDoc(db,t,m,d,l);if(!hrSqlVisible(t,x,l,refs.logins))hrSqlFail('Нет доступа',403);return x;};const writable=()=>{if(responsibleBlocked)hrSqlFail('Заполнение этого табеля заблокировано отделом кадров',403);if(d&&!['Черновик','Возвращено'].includes(d.status))hrSqlFail('Табель закрыт согласованием');};
+// Индивидуальная блокировка шаблона; операции сериализованы advisory lock.
+const responsibleBlocked=!!t?.input_blocked&&l!=='h_r';
+const pub=x=>({id:x.id,name:x.name,object:x.object,legal_entity:x.legal_entity,group_name:x.group_name,td_type:x.td_type,responsible_login:x.responsible_login,employee_count:x.employee_count,approvers:x.approvers,active:'Да',input_blocked:x.input_blocked===true});
+if(op==='hrInputControlGet'){hr();if(!t)hrSqlFail('Шаблон не найден',404);out={ok:true,blocked:t.input_blocked===true};}
+else if(op==='hrInputControlSet'){hr();if(!t)hrSqlFail('Шаблон не найден',404);if(typeof p.blocked!=='boolean')hrSqlFail('Некорректный режим');await db.query('UPDATE hr.templates SET input_blocked=$2,updated_at=now() WHERE id=$1',[t.id,p.blocked]);out={ok:true,blocked:p.blocked};}
+else if(op==='hrSetupInitApproversV4'){hr();out={ok:true,employees:refs.employees,objects:refs.objects,responsibles:(await db.query('SELECT login FROM public.users WHERE is_active IS TRUE AND login IS NOT NULL ORDER BY login')).rows.map(x=>x.login),templates:templates.map(pub),accessRequests:await hrSqlPending(db)};}
+else if(op==='hrSetupGetApproversV4'){hr();if(!t)hrSqlFail('Шаблон не найден');out={ok:true,template:{...pub(t),employees:t.people.map(e=>e.fio),employee_refs:t.people}};}
+else if(['hrSetupSaveApproversV4','hrSetupUpdateApproversV4'].includes(op)){
+  hr();
+  const updating=op==='hrSetupUpdateApproversV4';
+  if(updating&&!t)hrSqlFail('Шаблон не найден');
+  const name=String(p.name||'').trim(),object=String(p.object||'').trim(),responsible=hrSqlNorm(p.responsible_login);
+  if(!Array.isArray(p.employees))hrSqlFail('Некорректный список сотрудников');
+  const names=[...new Map(p.employees.map(e=>[typeof e==='string'?e:JSON.stringify([e.fio,e.org,e.grp,e.td]),e])).values()];
+  if(!name||!refs.objects.includes(object)||(!updating&&!names.length)||!responsible)hrSqlFail('Заполните название, объект, сотрудников и ответственного');
+  if(!(await db.query('SELECT 1 FROM public.users WHERE is_active IS TRUE AND lower(trim(login))=$1',[responsible])).rowCount)hrSqlFail('Ответственный не найден');
+  let list=refs.signers;if(!Array.isArray(list))hrSqlFail('Назначьте согласующих');
+  if(responsible==='h_r')list=list.filter(s=>s.role!=='Ответственное лицо');
+  if(list.filter(s=>s.role==='Ответственное лицо').length!==(responsible==='h_r'?0:1)||list.filter(s=>s.role==='Отдел кадров').length!==1||list.filter(s=>s.role==='Управляющий директор').length!==1)hrSqlFail('Назначьте согласующих');
+  const existing=updating?docs.filter(x=>Number(x.template_id)===t.id):[];
+  if(existing.length){
+    // HR может менять название, состав, ответственного и согласующих действующего шаблона.
+    // Маршруты уже отправленных документов остаются в hr.timesheets.signers.
+    if(object!==t.object||String(p.legal_entity||'')!==String(t.legal_entity||'')||String(p.group_name||'')!==String(t.group_name||'')||String(p.td_type||'')!==String(t.td_type||''))hrSqlFail('В шаблоне с табелями нельзя менять объект, юрлицо, группу и тип договора.');
+  }
+  const sameRoster=updating&&names.length===t.people.length&&names.every((item,i)=>{
+    const e=t.people[i];
+    return typeof item==='string'?(item===e.fio&&t.people.filter(x=>x.fio===item).length===1):['fio','org','grp','td'].every(k=>String(item[k]??'')===String(e[k]??''));
+  });
+  if(existing.length&&sameRoster){
+    // Без изменения состава не переписываем месячные снимки и связи сотрудников.
+    await db.query('UPDATE hr.templates SET name=$2,responsible_login=$3,signers=$4::jsonb,updated_at=now() WHERE id=$1',[t.id,name,responsible,JSON.stringify(list)]);
+    out={ok:true,id:t.id,employee_count:t.people.length,retained_current_count:0,removed_current_count:0,templates:(await hrSqlTemplates(db)).map(pub)};
+  }else{
+  const nextPeople=[];
+  for(const item of names){
+    const n=typeof item==='string'?item:item.fio;
+    const matches=e=>e.fio===n&&(!p.legal_entity||e.org===p.legal_entity)&&(!p.group_name||e.grp===p.group_name)&&(!p.td_type||e.td===p.td_type)&&(typeof item==='string'||(e.org===item.org&&e.grp===item.grp&&e.td===item.td));
+    let hits=(refs.employees||[]).filter(matches);
+    if(updating)hits.push(...t.people.filter(matches));
+    hits=[...new Map(hits.map(e=>[JSON.stringify([e.fio,e.org,e.grp,e.td]),e])).values()];
+    if(hits.length!==1)hrSqlFail('Уточните сотрудника и организацию в СПР: '+n);
+    const e=hits[0];
+    const eid=(await db.query(`INSERT INTO hr.employees(fio,legal_entity,group_name,td_type) VALUES($1,$2,$3,$4) ON CONFLICT(fio,legal_entity,group_name,td_type) DO UPDATE SET fio=EXCLUDED.fio RETURNING id`,[n,e.org,e.grp,e.td])).rows[0].id;
+    if(!nextPeople.some(x=>String(x.id)===String(eid)))nextPeople.push({id:eid,fio:n,org:e.org,grp:e.grp,td:e.td,position:e.position||''});
+  }
+  let id,retainedCurrent=0,removedCurrent=0;
+  if(updating){
+    id=t.id;
+    if(existing.length){
+      // Месячный снимок хранится на самом табеле; внешние ключи и записи дней сохраняются.
+      if(!Object.prototype.hasOwnProperty.call(existing[0],'employee_roster'))await db.query('ALTER TABLE hr.timesheets ADD COLUMN IF NOT EXISTS employee_roster jsonb');
+      for(const doc of existing){
+        const oldPeople=hrSqlRoster(t,doc);
+        const closed=!['Черновик','Возвращено'].includes(doc.status);
+        let roster;
+        if(doc.month_key<cur||closed){
+          // Не меняем состав исторических/согласуемых документов; удалённые строки становятся только для чтения.
+          const active=new Set(nextPeople.map(e=>String(e.id)));
+          roster=oldPeople.map(e=>({...e,input_locked:e.input_locked===true||!active.has(String(e.id))}));
+        }else if(doc.month_key===cur){
+          const data=(await db.query(`SELECT employee_id FROM hr.timesheet_days WHERE timesheet_id=$1 UNION SELECT employee_id FROM hr.timesheet_payments WHERE timesheet_id=$1`,[doc.id])).rows;
+          const result=hrSqlMergeCurrentRoster(oldPeople,nextPeople,new Set(data.map(e=>String(e.employee_id))));
+          roster=result.people;retainedCurrent=result.retained;removedCurrent=result.removed;
+        }else{
+          // На будущие месяцы действует новый состав.
+          roster=nextPeople;
+        }
+        await db.query('UPDATE hr.timesheets SET employee_roster=$2::jsonb WHERE id=$1',[doc.id,JSON.stringify(roster)]);
+      }
+    }else{
+      await db.query('UPDATE hr.templates SET name=$2,object=$3,legal_entity=$4,group_name=$5,td_type=$6,responsible_login=$7,signers=$8::jsonb,updated_at=now() WHERE id=$1',[id,name,object,p.legal_entity||'',p.group_name||'',p.td_type||'',responsible,JSON.stringify(list)]);
+    }
+    await db.query('DELETE FROM hr.template_employees WHERE template_id=$1',[id]);
+    await db.query('UPDATE hr.templates SET name=$2,responsible_login=$3,signers=$4::jsonb,updated_at=now() WHERE id=$1',[id,name,responsible,JSON.stringify(list)]);
+  }else{
+    id=(await db.query('INSERT INTO hr.templates(name,object,legal_entity,group_name,td_type,responsible_login,signers,created_by) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8) RETURNING id',[name,object,p.legal_entity||'',p.group_name||'',p.td_type||'',responsible,JSON.stringify(list),l])).rows[0].id;
+  }
+  for(const [position,e] of nextPeople.entries())await db.query('INSERT INTO hr.template_employees(template_id,employee_id,sort_order) VALUES($1,$2,$3)',[id,e.id,position+1]);
+  out={ok:true,id:Number(id),employee_count:nextPeople.length,retained_current_count:retainedCurrent,removed_current_count:removedCurrent,templates:(await hrSqlTemplates(db)).map(pub)};
+  }
+}
+else if(op==='hrSetupDelete'){
+  hr();
+  if(!t)hrSqlFail('Шаблон не найден',404);
+  // Полное удаление выбранного шаблона и его локальных данных в общей транзакции HR.
+  // Справочник сотрудников и документы во внешних системах не удаляются.
+  const args=[t.id];
+  const targetDocs='SELECT id FROM hr.timesheets WHERE template_id=$1';
+  const hasKedo=(await db.query("SELECT to_regclass('hr.kedo_timesheet_jobs') IS NOT NULL AS present")).rows[0].present;
+  if(hasKedo){
+    const jobs=(await db.query('SELECT id,state FROM hr.kedo_timesheet_jobs WHERE timesheet_id IN ('+targetDocs+') FOR UPDATE',args)).rows;
+    if(jobs.some(j=>j.state==='SENDING'))hrSqlFail('Табель отправляется в КЭДО. Повторите удаление после завершения отправки.',409);
+    await db.query('DELETE FROM hr.kedo_timesheet_jobs WHERE timesheet_id IN ('+targetDocs+')',args);
+  }
+  await db.query('DELETE FROM hr.access_requests WHERE template_id=$1',args);
+  await db.query('DELETE FROM hr.approval_history WHERE timesheet_id IN ('+targetDocs+')',args);
+  await db.query('DELETE FROM hr.timesheet_payments WHERE timesheet_id IN ('+targetDocs+')',args);
+  await db.query('DELETE FROM hr.timesheet_days WHERE timesheet_id IN ('+targetDocs+')',args);
+  const removedDocs=await db.query('DELETE FROM hr.timesheets WHERE template_id=$1',args);
+  await db.query('DELETE FROM hr.template_employees WHERE template_id=$1',args);
+  const removedTemplate=await db.query('DELETE FROM hr.templates WHERE id=$1',args);
+  if(removedTemplate.rowCount!==1)hrSqlFail('Шаблон не найден',404);
+  out={ok:true,deleted_timesheets:removedDocs.rowCount,accessRequests:await hrSqlPending(db)};
+}
+else if(op==='hrInputAssignedInit'){out={ok:true,templates:templates.filter(x=>hrSqlOwner(x,l)).map(pub)};}
+else if(op==='hrInputLoadTemplate'||op==='hrWFInputStateV6'){owner();let locked=!!d&&!['Черновик','Возвращено'].includes(d.status),complete=await hrSqlCompleteness(db,t,m,d);if(op==='hrWFInputStateV6')out={ok:true,status:d?.status||'Черновик',submitted:locked,input_blocked:responsibleBlocked,can_submit:!responsibleBlocked&&!locked&&(l==='h_r'||complete.ok),completeness:complete};else{let saved={},people=hrSqlRoster(t,d,m);for(const c of await hrSqlCells(db,d)){let e=people.find(e=>String(e.id)===String(c.employee_id));if(e)(saved[e.fio]??={})[c.day]=c.day_code;}let grants=await hrSqlGrants(db,t,l,m,today);out={ok:true,template:{...pub(t),employee_count:people.length,employees:people,employee_names:people.map(e=>e.fio),saved_codes:saved},today,editable_dates:hrSqlEditable(m,today),special_access:grants.dates,special_access_grants:grants.grants,input_blocked:responsibleBlocked,workflow_locked:locked,workflow_status:d?.status||'Черновик'};}}
+else if(op==='hrInputSaveAssigned'){owner();writable();let edit=hrSqlEditable(m,today),grants=await hrSqlGrants(db,t,l,m,today),seen=new Set(),changes=[];for(const person of p.people||[]){const matches=hrSqlRoster(t,d,m).filter(x=>x.fio===person.fio);if(matches.length!==1)hrSqlFail('Сотрудник не найден или ФИО неоднозначно');let e=matches[0];if(e.input_locked===true)hrSqlFail('Сотрудник исключён из состава. Его данные закрыты для изменения',403);for(const cell of person.days||[]){let date=hrSqlDate(cell.date),code=String(cell.code||'');if(!date.startsWith(m)||date>today||(l!=='h_r'&&!edit[date]&&!grants.dates[date]))hrSqlFail('Дата закрыта: '+date);let k=e.id+'|'+date;if(seen.has(k))hrSqlFail('Дубли');seen.add(k);let [letter,digit]=hrSqlCode(e.td,code);changes.push({e,date,code,letter,digit});}}if(!changes.length)hrSqlFail('Нет изменений');await hrSqlValidateTerminations(db,t,changes);d=await hrSqlEnsure(db,t,m,l);let old=await hrSqlCells(db,d),inserted=0,updated=0,unchanged=0;for(const c of changes){let prior=old.find(x=>String(x.employee_id)===String(c.e.id)&&x.day===c.date);if(prior?.day_code===c.code){unchanged++;continue;}await db.query(`INSERT INTO hr.timesheet_days(timesheet_id,employee_id,work_date,day_code,hours,letter,digit,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(timesheet_id,employee_id,work_date) DO UPDATE SET day_code=EXCLUDED.day_code,hours=EXCLUDED.hours,letter=EXCLUDED.letter,digit=EXCLUDED.digit,updated_by=EXCLUDED.updated_by,updated_at=now()`,[d.id,c.e.id,c.date,c.code,TSR_getHoursByTypeAndLetter_(c.e.td,c.letter,c.digit),c.letter,c.digit,l]);prior?updated++:inserted++;}out={ok:true,inserted,updated,unchanged,total:changes.length};}
+else if(op==='hrWFSubmitV5'){owner();writable();if(m>cur)hrSqlFail('Будущий месяц');let complete=await hrSqlCompleteness(db,t,m,d);if(l!=='h_r'&&!complete.ok)hrSqlFail('Табель не заполнен полностью: '+complete.missing_count);let list=t.signers||[],r=list.find(s=>s.role==='Ответственное лицо'),h=list.find(s=>s.role==='Отдел кадров'),b=list.find(s=>s.role==='Управляющий директор');let hrOwner=hrSqlNorm(t.responsible_login)==='h_r';if((!hrOwner&&!r)||!h||!b)hrSqlFail('Настройте согласующих');let extras=list.filter(s=>!['Ответственное лицо','Отдел кадров','Управляющий директор'].includes(s.role)),ordered=hrOwner?[h,...extras,b]:[r,h,...extras,b],signers=ordered.map(s=>({fio:s.fio,name:s.short_name,login:s===h?'h_r':refs.logins?.[hrSqlNameKey(s.fio)]||refs.logins?.[hrSqlNameKey(s.short_name)]||'',step:s===r?0:s===h?1:s===b?3:2}));if(signers.some(s=>!s.login)||new Set(signers.map(s=>s.login)).size!==signers.length||signers[0].login!==hrSqlNorm(t.responsible_login)||signers.at(-1).login!=='k_ermek')hrSqlFail('Проверьте ТабельЛогиныСогласующих и ответственного');for(const s of signers)if(!(await db.query('SELECT 1 FROM public.users WHERE is_active IS TRUE AND lower(trim(login))=$1',[s.login])).rowCount)hrSqlFail('Неактивный согласующий: '+s.name);let rev=d?.status==='Возвращено'?Number(d.revision)+1:1;d=await hrSqlEnsure(db,t,m,l);d=(await db.query(`UPDATE hr.timesheets SET status='На согласовании',signers=$2::jsonb,revision=$3,submitted_by=$4,submitted_at=now(),return_reason=NULL WHERE id=$1 RETURNING *`,[d.id,JSON.stringify(signers),rev,l])).rows[0];if(l!==signers[0].login)await hrSqlLog(db,d,{login:l,fio:'Жамангарина Рахат Жигеровна'},'HR отправил','');await hrSqlLog(db,d,signers[0],l===signers[0].login?'Ответственный отправил':'Автосогласование ответственного',l===signers[0].login?'Подтверждение при отправке':'Автоматически при отправке HR; личного согласования не было');out={ok:true};}
+else if(op==='hrWFDecisionV5'){let x=await visible();if(!x.can_act)hrSqlFail('Не ваш этап согласования',403);let s=x.signers.find(s=>s.login===l),comment=String(p.comment||'').trim();if(p.action==='return'){if(!comment)hrSqlFail('Укажите причину возврата');await hrSqlLog(db,d,s,'Возвращено',comment);await db.query("UPDATE hr.timesheets SET status='Возвращено',return_reason=$2,updated_at=now() WHERE id=$1",[d.id,comment]);}else if(p.action==='approve'){await hrSqlLog(db,d,s,s.step===3?'Утверждено':'Согласовано','');if(s.step===3){await db.query("UPDATE hr.timesheets SET status='Утверждено',approved_at=now(),updated_at=now() WHERE id=$1",[d.id]);await hrKedoQueue(db,t,m,d);}else await db.query('UPDATE hr.timesheets SET updated_at=now() WHERE id=$1',[d.id]);}else hrSqlFail('Неверное действие');out={ok:true};}
+// Общая история комментариев по шаблону, независимо от выбранного месяца.
+else if(op==='hrWFDetailV5'&&p.comment_action!==undefined){
+  if(!p.id||!p.month||!t)hrSqlFail('Выберите конкретный табель',404);
+  if(!d&&m!==cur)hrSqlFail('Табель за выбранный месяц не найден',404);
+  if(!hrSqlCommentVisible(t,l,refs.logins))hrSqlFail('Нет доступа к комментариям этого табеля',403);
+  if(!['list','add'].includes(p.comment_action))hrSqlFail('Неизвестное действие с комментариями');
+  if(!(await db.query("SELECT to_regclass('hr.timesheet_comments') IS NOT NULL AS present")).rows[0]?.present)hrSqlFail('Сначала выполните SQL-скрипт hr_timesheet_comments.sql',409);
+  if(p.comment_action==='add'){
+    const comment=typeof p.comment==='string'?p.comment.trim():'';
+    if(!comment||comment.length>2000)hrSqlFail('Введите комментарий от 1 до 2000 символов');
+    // Если это виртуальный черновик, сохраняем его, чтобы история комментариев была доступна и в следующих месяцах.
+    if(!d)await hrSqlEnsure(db,t,m,l);
+    await db.query(`INSERT INTO hr.timesheet_comments(template_id,month,author_login,comment)
+      VALUES($1,$2::date,$3,$4)`,[t.id,m+'-01',l,comment]);
+  }
+  const comments=(await db.query(`SELECT id,author_login AS login,comment,to_char(month,'YYYY-MM') AS month,
+    to_char(created_at AT TIME ZONE 'Asia/Almaty','DD.MM.YYYY HH24:MI:SS') AS at
+    FROM hr.timesheet_comments WHERE template_id=$1
+    ORDER BY created_at,id`,[t.id])).rows;
+  out={ok:true,comments};
+}
+else if(op==='hrWFResolveV5'||op==='hrWFDetailV5'){if(!t){let matches=templates.filter(x=>x.object===p.object&&x.legal_entity===p.org&&x.group_name===p.group&&x.td_type===p.type);if(matches.length===1){t=matches[0];d=docs.find(x=>Number(x.template_id)===t.id&&x.month_key===m);}}out={ok:true,document:await visible()};}
+else if(op==='hrWFQueueV5'&&p.monitor===true){out=await hrSqlMonitor(db,templates,docs,today,cur,l,refs.logins);}
+else if(op==='hrWFQueueV5'||op==='getTimeSheetInitData'){let documents=[];for(const t of templates){let ds=docs.filter(d=>Number(d.template_id)===t.id);if(!ds.some(d=>d.month_key===cur))ds.push({month_key:cur,status:'Черновик'});for(const d of ds){let x=await hrSqlDoc(db,t,d.month_key,d.id?d:null,l);if(hrSqlVisible(t,x,l,refs.logins))documents.push({...x,employee_count:hrSqlRoster(t,d.id?d:null,d.month_key).length,can_comment:hrSqlCommentVisible(t,l,refs.logins)});}}documents.sort((a,b)=>b.month.localeCompare(a.month)||a.name.localeCompare(b.name,'ru'));if(op==='hrWFQueueV5')out={ok:true,documents,count:documents.filter(x=>x.can_act).length};else{let rows=documents.map(x=>({object:x.object,month:x.month,org:x.org,group:x.group,type:x.type}));let values=k=>[...new Set(rows.map(x=>x[k]).filter(Boolean))].sort();out={rows,objects:values('object'),months:values('month'),orgs:values('org'),groups:values('group'),types:values('type')};}}
+else if(op==='getTimeSheetData'){if(!p.id&&!p.template_id){let matches=templates.filter(x=>x.object===p.object&&x.legal_entity===p.org&&x.group_name===p.group&&x.td_type===p.type);if(matches.length!==1)hrSqlFail('Выберите конкретный табель');t=matches[0];d=docs.find(x=>Number(x.template_id)===t.id&&x.month_key===m);}await visible();out=await hrSqlReport(db,t,m,d);}
+else if(op==='hrAccessRequestCreate'){owner();if(responsibleBlocked)hrSqlFail('Заполнение этого табеля заблокировано отделом кадров',403);if(hrSqlNorm(t.responsible_login)!==l)hrSqlFail('Только ответственный');let from=hrSqlDate(p.date_from),to=hrSqlDate(p.date_to),reason=String(p.reason||'').trim();if(from>to||to>today||from.slice(0,7)!==to.slice(0,7)||!reason)hrSqlFail('Проверьте даты и причину');let id=(await db.query(`INSERT INTO hr.access_requests(template_id,month,template_name,object,requested_by,requester_login,date_from,date_to,reason,status) VALUES($1,$2,$3,$4,$5,$5,$6,$7,$8,'Новый') RETURNING id`,[t.id,from.slice(0,7)+'-01',t.name,t.object,l,from,to,reason])).rows[0].id;out={ok:true,id};}
+else if(['hrAccessRequestApprove','hrAccessRequestReject'].includes(op)){hr();let approve=op==='hrAccessRequestApprove',deadline=approve?new Date(String(p.deadline)+'+05:00'):null;if(approve&&(!Number.isFinite(deadline.getTime())||deadline<=new Date()))hrSqlFail('Укажите будущий дедлайн');let r=await db.query(`UPDATE hr.access_requests SET status=$2,deadline=$3,decided_by=$4,decided_at=now() WHERE id=$1 AND status='Новый'`,[p.id,approve?'Разрешено':'Отклонено',deadline,l]);if(!r.rowCount)hrSqlFail('Запрос уже обработан или не найден');out={ok:true,requests:await hrSqlPending(db)};}
+else if(op==='hrGeneralMonthsV1'||op==='hrGeneralLoadV1'){if(!['h_r','k_ermek','v_shevchenko','k_talimzhan','a_symbat','b_erkin'].includes(l)&&!templates.some(t=>hrSqlOwner(t,l)))hrSqlFail('Нет доступа',403);if(op==='hrGeneralMonthsV1')out={ok:true,months:[...new Set([cur,...docs.map(d=>d.month_key)])].sort().reverse()};else{let rows=[];for(const t of templates){let d=docs.find(x=>Number(x.template_id)===t.id&&x.month_key===m);let r=await hrSqlReport(db,t,m,d);for(const x of r.rows)rows.push({...x,template_id:t.id,name:t.name,status:d?.status==='Черновик'||!d?'На заполнении':d.status});}out={ok:true,month:m,daysInMonth:hrSqlDays(m),rows,documents_count:templates.length,warnings:[]};}}
+else hrSqlFail('Неизвестная операция');await db.query('COMMIT');res.json(out);
+}catch(e){if(db)await db.query('ROLLBACK').catch(()=>{});if(!e.hrStatus)console.error('HR SQL V2',e.message);res.status(e.hrStatus||500).json({ok:false,error:e.hrStatus?e.message:'Ошибка базы табеля'});}finally{if(db)db.release();}});
+
+
+// HR KEDO: immutable approved snapshot, durable queue, no automatic duplicate POST.
+const hrKedoEnabled=()=>process.env.KEDO_TIMESHEET_ENABLED==='true';
+let hrKedoBusy=false;
+async function hrKedoQueue(db,t,m,d){
+ if(!hrKedoEnabled())return;
+ const x=await hrSqlDoc(db,t,m,{...d,status:'Утверждено'},'');
+ if(!x.signers.length||x.signers.some(s=>!s.approved))throw Error('HR_KEDO_INCOMPLETE_APPROVAL');
+ const report=await hrSqlReport(db,t,m,d);
+ await db.query(`INSERT INTO hr.kedo_timesheet_jobs(timesheet_id,revision,snapshot) VALUES($1,$2,$3::jsonb) ON CONFLICT(timesheet_id,revision) DO NOTHING`,[d.id,d.revision,JSON.stringify({report,name:t.name,signers:x.signers,history:x.history,month:m,number:'TS-'+d.id+'-'+d.revision,date:hrSqlToday().split('-').reverse().join('.')})]);
+}
+async function hrKedoPdf(s){
+ const PDFDocument=require('pdfkit');
+ const fs=require('fs');
+ const font=process.env.KEDO_TIMESHEET_FONT||'/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf';
+ if(!fs.existsSync(font))throw Error('HR_KEDO_FONT_MISSING');
+ const doc=new PDFDocument({size:'A3',layout:'landscape',margin:24,autoFirstPage:false});
+ const chunks=[];const finished=new Promise((resolve,reject)=>{doc.on('data',x=>chunks.push(x));doc.on('end',()=>resolve(Buffer.concat(chunks)));doc.on('error',reject);});
+ const r=s.report,n=r.daysInMonth,gph=String(r.type).trim().toUpperCase()==='ГПХ';
+ const cols=[['№',24],['ФИО',145],['Должность',115]];
+ for(let i=1;i<=n;i++){cols.push([String(i),24]);if(i===15)cols.push(['1 пол.',32]);}
+ cols.push(['2 пол.',32],['Дни',28],['Часы',32]);if(gph)cols.push(['Оплата',64],['Вознаграждение',74],['К выплате',64]);
+ const factor=Math.min(1,(1190-48)/cols.reduce((a,c)=>a+c[1],0));cols.forEach(c=>c[1]*=factor);
+ let y=0;const row=(values,header=false)=>{doc.fontSize(header?7:7);let h=Math.max(19,...values.map((v,i)=>doc.heightOfString(String(v??''),{width:cols[i][1]-4,align:(i===1||i===2)?'left':'center'})+6));if(y+h>doc.page.height-30){if(header)throw Error('HR_KEDO_HEADER_TOO_LARGE');page();}let x=24;values.forEach((v,i)=>{const w=cols[i][1];if(header)doc.rect(x,y,w,h).fillAndStroke('#eeeeee','#555555');else doc.rect(x,y,w,h).stroke('#555555');doc.fillColor('#111111').text(String(v??''),x+2,y+3,{width:w-4,align:(i===1||i===2)?'left':'center',lineBreak:true});x+=w;});y+=h;};
+ const months=['Январь','Февраль','Март','Апрель','Май','Июнь','Июль','Август','Сентябрь','Октябрь','Ноябрь','Декабрь'];
+ const monthKey=String(s.month||r.monthLabel||'');
+ const monthMatch=/^(\d{4})-(0[1-9]|1[0-2])$/.exec(monthKey);
+ const monthText=monthMatch?months[Number(monthMatch[2])-1]+' '+monthMatch[1]+' г.':monthKey;
+ const title=gph?'Реестр предоставляемых работ-услуг по договору возмездного оказания услуг':'Табель учета рабочего времени';
+ const page=()=>{
+   doc.addPage();doc.font(font).fillColor('#111111');
+   const left=24,labelW=90,valueW=180,tableW=cols.reduce((a,c)=>a+c[1],0);
+   let top=24;
+   const orgKey=String(r.org||'').trim().toLocaleLowerCase('ru').replace(/\s+/g,' ');
+   const companies=new Map([
+     ['сервис нс',['СЕРВИС НС','Сервис НС']],
+     ['ск жилой дом',['СК Жилой дом','СК Жилой дом']],
+     ['sapa asphalt',['Sapa asphalt','Sapa asphalt']]
+   ]);
+   const company=companies.get(orgKey);
+   if(company){
+     const boldFont=font.replace(/DejaVuSans\.ttf$/,'DejaVuSans-Bold.ttf');
+     doc.font(boldFont!==font&&fs.existsSync(boldFont)?boldFont:font).fontSize(15);
+     const companyLines=['«'+company[0]+'» Жауапкершілігі Шектеулі Серіктестігі','Товарищество с ограниченной ответственностью «'+company[1]+'»'];
+     for(const line of companyLines){
+       const h=doc.heightOfString(line,{width:doc.page.width-48,align:'center'});
+       doc.text(line,left,top,{width:doc.page.width-48,align:'center'});
+       top+=h+5;
+     }
+     top+=12;
+     doc.font(font);
+   }
+   const titleX=left+labelW+valueW+16,titleW=tableW-labelW-valueW-32;
+   doc.fontSize(12);
+   const titleH=doc.heightOfString(title,{width:titleW,align:'center'});
+   doc.text(title,titleX,top,{width:titleW,align:'center'});
+   doc.fontSize(9);
+   const info=[['Организация',r.org],['Месяц',monthText],['Участок',r.object]];
+   let metaY=top;
+   for(const [label,raw] of info){
+     const value=String(raw??'');
+     const h=Math.max(19,doc.heightOfString(value,{width:valueW-10})+8);
+     doc.rect(left,metaY,labelW,h).fillAndStroke('#f2f2f2','#555555');
+     doc.rect(left+labelW,metaY,valueW,h).stroke('#555555');
+     doc.fillColor('#111111').text(label,left+5,metaY+4,{width:labelW-10});
+     doc.text(value,left+labelW+5,metaY+4,{width:valueW-10});
+     metaY+=h;
+   }
+   y=Math.max(metaY,top+titleH)+5;
+   row(cols.map(c=>c[0]),true);
+ };
+ page();for(const [index,a] of r.rows.entries()){const v=[index+1,a.fio,a.position||''];for(let i=1;i<=n;i++){v.push(a.days?.[i]?.display||'');if(i===15)v.push(a.totalDays1+' / '+a.totalHours1);}v.push(a.totalDays2+' / '+a.totalHours2,a.totalDays,a.totalHours);if(gph)v.push(a.payDog,a.reward,a.payout);row(v);}
+ y+=18;for(const person of s.signers){if(y>doc.page.height-70){doc.addPage();doc.font(font);y=28;}const action=Number(person.step)===3?'Утверждено':'Согласовано';const h=s.history.filter(x=>x.login===person.login&&[action,'Ответственный отправил','Автосогласование ответственного'].includes(x.action)).at(-1);doc.fontSize(10).text([person.fio||person.name,action,h?.at||''].join(' — '),24,y,{width:doc.page.width-48});y=doc.y+5;}
+ doc.end();return finished;
+}
+function hrKedoConfig(){const root=new URL(KEDO_ROOT_);if(root.protocol!=='https:'||root.username||root.password||root.pathname!=='/'||root.search||root.hash||!KEDO_TOKEN_)throw Error('HR_KEDO_CONFIG');const type=process.env.KEDO_TIMESHEET_TYPE_ID,head=process.env.KEDO_HEAD_EMPLOYEE_ID,workflow=process.env.KEDO_TIMESHEET_WORKFLOW_ID;if(![type,head,workflow].every(x=>KEDO_DRIVE_UUID_RE_.test(x||'')))throw Error('HR_KEDO_IDS');return {url:root.origin+'/api/v1/hr/documents/management/documents',type,head,workflow};}
+async function hrKedoGasUpload(documentId,bytes){
+  if(!KEDO_DRIVE_UUID_RE_.test(documentId))throw new Error('KEDO_INVALID_DOCUMENT_ID');
+  const url=new URL(String(process.env.KEDO_TIMESHEET_GAS_URL||''));
+  if(url.origin!=='https://script.google.com'||!/^\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(url.pathname)||url.search||url.hash||url.username||url.password)throw new Error('KEDO_TIMESHEET_GAS_URL_INVALID');
+  const timestamp=String(Date.now());
+  const base64=bytes.toString('base64');
+  const digest=crypto.createHash('sha256').update(base64,'utf8').digest('hex');
+  const signature=crypto.createHmac('sha256',process.env.KEDO_TIMESHEET_GAS_SECRET).update([timestamp,documentId,String(process.env.KEDO_TIMESHEET_FOLDER_ID||'').trim(),digest].join('\n')).digest('hex');
+  const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({timestamp,documentId,folderId:String(process.env.KEDO_TIMESHEET_FOLDER_ID||'').trim(),base64,signature}),redirect:'manual',signal:AbortSignal.timeout(90000)});
+  let response=r;
+  if([301,302,303].includes(r.status)){
+    const next=new URL(r.headers.get('location')||'');
+    if(next.origin!=='https://script.googleusercontent.com'||next.username||next.password)throw new Error('KEDO_GAS_REDIRECT_INVALID');
+    response=await fetch(next,{redirect:'error',signal:AbortSignal.timeout(30000)});
+  }
+  if(!response.ok)throw new Error('KEDO_GAS_HTTP_'+response.status);
+  const j=await response.json();
+  if(!j.ok||! /^[A-Za-z0-9_-]{10,200}$/.test(String(j.fileId||'')))throw new Error('KEDO_GAS_'+String(j.error||'INVALID_RESPONSE').replace(/[^A-Z0-9_]/g,'').slice(0,80));
+  return j.fileId;
+}
+async function hrKedoGetPdf(documentId){
+  const origin=new URL(KEDO_ROOT_).origin;
+  const files=await kedoDriveRequestJson_('/documents/'+encodeURIComponent(documentId)+'/ext/files');
+  const file=files.elements.find(f=>f.key===documentId+'/print_form.pdf' && f.type==='application/pdf') || files.elements.find(f=>f.key===documentId+'/pdf.pdf' && f.type==='application/pdf');
+  if(!file)throw new Error('HR_KEDO_PDF_NOT_FOUND');
+  let url;
+  try{url=new URL(String(file.link||''));}catch(_){throw new Error('ORDER_PDF_LINK_MISSING')}
+  const expected='/api/v1/hr/documents/management/documents/'+documentId+'/files';
+  if(url.origin!==origin||url.protocol!=='https:'||url.pathname!==expected||
+     url.username||url.password||url.hash||url.searchParams.size!==1||
+     url.searchParams.getAll('file_key').length!==1||
+     url.searchParams.get('file_key')!==file.key)
+    throw new Error('ORDER_PDF_LINK_UNEXPECTED');
+  const r=await fetch(url,{headers:{Authorization:'User-Token '+KEDO_TOKEN_,Accept:'application/pdf'},
+    redirect:'error',signal:AbortSignal.timeout(35000)});
+  if(!r.ok)throw new Error('KEDO_PRINT_PDF_HTTP_'+r.status);
+  if(Number(r.headers.get('content-length')||0)>8*1024*1024)
+    throw new Error('ORDER_PDF_TOO_LARGE');
+  const bytes=Buffer.from(await r.arrayBuffer());
+  if(bytes.length>8*1024*1024 || bytes.subarray(0,5).toString('latin1')!=='%PDF-')
+    throw new Error('ORDER_PDF_INVALID');
+  return bytes;
+}
+async function hrKedoArchive(){
+ if(!process.env.KEDO_TIMESHEET_GAS_URL||!process.env.KEDO_TIMESHEET_FOLDER_ID||String(process.env.KEDO_TIMESHEET_GAS_SECRET||'').length<32)return;
+ const rows=(await pool.query("SELECT id,document_id FROM hr.kedo_timesheet_jobs WHERE state='COMPLETED' AND document_id IS NOT NULL AND file_id IS NULL ORDER BY checked_at NULLS FIRST,id LIMIT 10")).rows;
+ for(const p of rows){try{
+  if(!KEDO_DRIVE_UUID_RE_.test(p.document_id))throw Error('HR_KEDO_INVALID_ID');
+  const bytes=await hrKedoGetPdf(p.document_id);
+  const fileId=await hrKedoGasUpload(p.document_id,bytes);
+  const fileUrl='https://drive.google.com/file/d/'+encodeURIComponent(fileId)+'/view';
+  await pool.query("UPDATE hr.kedo_timesheet_jobs SET file_id=$2,file_url=$3,archived_at=now(),error=NULL,checked_at=now(),updated_at=now() WHERE id=$1 AND state='COMPLETED'",[p.id,fileId,fileUrl]);
+ }catch(e){await pool.query('UPDATE hr.kedo_timesheet_jobs SET checked_at=now(),error=$2 WHERE id=$1',[p.id,String(e.message).slice(0,200)]);}}
+}
+async function hrKedoTick(){if(!hrKedoEnabled()||hrKedoBusy)return;hrKedoBusy=true;try{
+ const cfg=hrKedoConfig();
+ // A stale SENDING is uncertain: do not repeat the POST after restart/timeouts.
+ await pool.query("UPDATE hr.kedo_timesheet_jobs SET state='UNKNOWN',error='Проверьте наличие документа в КЭДО',updated_at=now() WHERE state='SENDING' AND updated_at<now()-interval '10 minutes'");
+ const j=(await pool.query(`UPDATE hr.kedo_timesheet_jobs SET state='SENDING',updated_at=now() WHERE id=(SELECT id FROM hr.kedo_timesheet_jobs WHERE state='QUEUED' ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING *`)).rows[0];
+ if(j){let attempted=false;try{
+ const pdf=await hrKedoPdf(j.snapshot);if(pdf.length>32*1024*1024)throw Error('HR_KEDO_PDF_TOO_LARGE');
+ const form=new FormData();form.append('file',new Blob([pdf],{type:'application/pdf'}),j.snapshot.number+'.pdf');form.append('json_body',JSON.stringify({document_type_id:cfg.type,employee_id:cfg.head,head_employee_id:cfg.head,workflow_id:cfg.workflow,number:j.snapshot.number,document_date:j.snapshot.date}));
+ attempted=true;const response=await fetch(cfg.url,{method:'POST',headers:{Authorization:'User-Token '+KEDO_TOKEN_},body:form,redirect:'error',signal:AbortSignal.timeout(90000)});if(!response.ok){const e=Error('KEDO_HTTP_'+response.status);e.definite=[400,401,403,404].includes(response.status);throw e;}const data=await response.json();if(!KEDO_DRIVE_UUID_RE_.test(data.document_id||''))throw Error('KEDO_DOCUMENT_ID_MISSING');
+ await pool.query("UPDATE hr.kedo_timesheet_jobs SET state='SENT',document_id=$2,error=NULL,updated_at=now() WHERE id=$1",[j.id,data.document_id]);console.log('[KEDO TIMESHEET] SENT',j.id,data.document_id);
+ }catch(e){await pool.query("UPDATE hr.kedo_timesheet_jobs SET state=$2,error=$3,updated_at=now() WHERE id=$1",[j.id,attempted&&!e.definite?'UNKNOWN':'ERROR',String(e.message).slice(0,200)]);console.error('[KEDO TIMESHEET] ERROR',j.id,e.message);}}
+ const pending=(await pool.query("SELECT id,document_id FROM hr.kedo_timesheet_jobs WHERE state IN ('SENT','DRAFT','CONVERTING','IN_PROCESS','ON_SIGN') AND document_id IS NOT NULL ORDER BY checked_at NULLS FIRST,id LIMIT 20")).rows;
+ for(const p of pending){try{const response=await fetch(cfg.url+'/'+p.document_id,{headers:{Authorization:'User-Token '+KEDO_TOKEN_},redirect:'error',signal:AbortSignal.timeout(15000)});if(!response.ok)throw Error('KEDO_HTTP_'+response.status);const data=await response.json();if(!['DRAFT','CONVERTING','IN_PROCESS','ON_SIGN','COMPLETED','REJECTED','REVOKED'].includes(data.status))throw Error('KEDO_UNKNOWN_STATUS');await pool.query('UPDATE hr.kedo_timesheet_jobs SET state=$2,checked_at=now(),error=NULL,updated_at=now() WHERE id=$1',[p.id,data.status]);}catch(e){await pool.query('UPDATE hr.kedo_timesheet_jobs SET checked_at=now(),error=$2 WHERE id=$1',[p.id,String(e.message).slice(0,200)]);}}
+ await hrKedoArchive();
+ }catch(e){console.error('[KEDO TIMESHEET] WORKER',e.message);}finally{hrKedoBusy=false;}}
+if(hrKedoEnabled()){setInterval(hrKedoTick,60000).unref();setTimeout(hrKedoTick,10000).unref();}
+
+// Personal supplier table preferences. Identity comes only from the verified session.
+app.get('/lzk/supplier-view-settings', async (req,res) => {
+  try {
+    const u=await getAuthenticatedFtUser(req);
+    if(!u) return res.status(401).json({success:false,error:'Войдите заново'});
+    const r=await pool.query('SELECT hidden_columns,column_widths FROM public.supplier_view_settings WHERE user_login=$1',[u.login.trim().toLowerCase()]);
+    res.set('Cache-Control','no-store').json({success:true,settings:r.rows[0]||null});
+  } catch(e){console.error('supplier view GET',e);res.status(500).json({success:false,error:'Не удалось загрузить настройки'});}
+});
+app.post('/lzk/supplier-view-settings', async (req,res) => {
+  try {
+    const u=await getAuthenticatedFtUser(req);
+    if(!u) return res.status(401).json({success:false,error:'Войдите заново'});
+    const {hidden_columns:h,column_widths:w}=req.body||{};
+    const validKey=k=>typeof k==='string' && /^[a-zA-Z0-9_]{1,80}$/.test(k) && !['__proto__','constructor','prototype'].includes(k);
+    if((h===undefined && w===undefined) ||
+       (h!==undefined && (!Array.isArray(h)||h.length>200||!h.every(validKey))) ||
+       (w!==undefined && (!w||typeof w!=='object'||Array.isArray(w)||Object.keys(w).length>200||!Object.entries(w).every(([k,v])=>validKey(k)&&Number.isInteger(v)&&v>=60&&v<=5000))))
+       return res.status(400).json({success:false,error:'Некорректные настройки'});
+    await pool.query(`INSERT INTO public.supplier_view_settings(user_login,hidden_columns,column_widths)
+      VALUES($1,COALESCE($2::jsonb,'[]'::jsonb),COALESCE($3::jsonb,'{}'::jsonb))
+      ON CONFLICT(user_login) DO UPDATE SET
+      hidden_columns=COALESCE($2::jsonb,supplier_view_settings.hidden_columns),
+      column_widths=COALESCE($3::jsonb,supplier_view_settings.column_widths),updated_at=now()`,
+      [u.login.trim().toLowerCase(),h===undefined?null:JSON.stringify([...new Set(h)]),w===undefined?null:JSON.stringify(w)]);
+    res.json({success:true});
+  }catch(e){console.error('supplier view POST',e);res.status(500).json({success:false,error:'Не удалось сохранить настройки'});}
+});
 
 app.listen(PORT, () => console.log("Server started on port " + PORT));
