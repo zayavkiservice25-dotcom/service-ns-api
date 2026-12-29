@@ -22576,4 +22576,101 @@ app.post('/lzk/supplier-view-settings', async (req,res) => {
   }catch(e){console.error('supplier view POST',e);res.status(500).json({success:false,error:'Не удалось сохранить настройки'});}
 });
 
+
+// =====================================================
+// Единая должностная роль. Старые маршруты и проверки доступа сохранены.
+// Требуется предварительно выполнить SQL_unified_roles.txt.
+// =====================================================
+async function unifiedRolesAdmin(req, res, db = pool) {
+  const actor = await getAuthenticatedFtUser(req, db);
+  if (!actor || String(actor.login).trim().toLowerCase() !== 'admin') {
+    res.status(403).json({ success:false, message:'Требуется подтвержденная сессия администратора' });
+    return null;
+  }
+  return actor;
+}
+
+app.get('/unified-roles/me', async (req,res) => {
+  try {
+    const actor = await getAuthenticatedFtUser(req);
+    if (!actor) return res.status(401).json({success:false,message:'Войдите заново'});
+    const result = await pool.query(`SELECT u.id,u.login,r.id AS role_id,r.code AS role_code,r.title AS role_name,
+      ARRAY(SELECT p.code FROM public.app_permissions p
+        LEFT JOIN public.app_user_permissions up ON up.user_id=u.id AND up.permission_code=p.code
+        WHERE COALESCE(up.allowed, EXISTS(SELECT 1 FROM public.app_role_permissions rp
+          WHERE rp.role_id=u.role_id AND rp.permission_code=p.code))
+        ORDER BY p.code) AS permissions
+      FROM public.users u JOIN public.app_roles r ON r.id=u.role_id
+      WHERE lower(trim(u.login))=lower(trim($1)) AND u.is_active=true`,[actor.login]);
+    if (!result.rowCount) return res.status(404).json({success:false,message:'Роль не найдена'});
+    res.set('Cache-Control','no-store').json({success:true,user:result.rows[0]});
+  } catch(e) { console.error('unified role me',e); res.status(500).json({success:false,message:'Ошибка получения роли'}); }
+});
+
+app.get('/unified-roles/users', async (req,res) => {
+  try {
+    if (!await unifiedRolesAdmin(req,res)) return;
+    const [u,r] = await Promise.all([
+      pool.query(`SELECT u.id,u.login,u.last_name,u.first_name,u.middle_name,u.is_active,u.role_id,
+        r.title AS role_name,u.role_ft,u.role_hr,u.role_lzk,u.role_contracts
+        FROM public.users u LEFT JOIN public.app_roles r ON r.id=u.role_id ORDER BY u.last_name,u.first_name,u.id`),
+      pool.query('SELECT id,code,title FROM public.app_roles ORDER BY title')
+    ]);
+    res.set('Cache-Control','no-store').json({success:true,rows:u.rows,roles:r.rows});
+  } catch(e) {console.error('unified role list',e);res.status(500).json({success:false,message:'Ошибка загрузки ролей. Проверьте миграцию SQL.'});}
+});
+
+app.post('/unified-roles/create', async (req,res) => {
+  try {
+    if (!await unifiedRolesAdmin(req,res)) return;
+    const title=String(req.body?.title||'').trim();
+    if (!title || title.length>160) return res.status(400).json({success:false,message:'Укажите название должности (до 160 символов)'});
+    const existing=await pool.query('SELECT id,code,title FROM public.app_roles WHERE lower(trim(title))=lower($1)',[title]);
+    if(existing.rowCount) return res.json({success:true,role:existing.rows[0]});
+    const q=await pool.query('INSERT INTO public.app_roles(code,title) VALUES($1,$2) RETURNING id,code,title',
+      ['custom_'+crypto.randomBytes(12).toString('hex'),title]);
+    res.json({success:true,role:q.rows[0]});
+  } catch(e) {console.error('unified role create',e);res.status(e.code==='23505'?409:500).json({success:false,message:'Не удалось создать роль'});}
+});
+
+app.post('/unified-roles/assign', async (req,res) => {
+  let db;
+  try {
+    db=await pool.connect();
+    const actor=await unifiedRolesAdmin(req,res,db);
+    if(!actor) return;
+    const userId=String(req.body?.user_id||'');
+    const roleId=String(req.body?.role_id||'');
+    if(!/^[1-9][0-9]{0,17}$/.test(userId)||!/^[1-9][0-9]{0,17}$/.test(roleId))
+      return res.status(400).json({success:false,message:'Выберите пользователя и роль'});
+    await db.query('BEGIN');
+    const u=(await db.query('SELECT id,login,role_id FROM public.users WHERE id=$1 FOR UPDATE',[userId])).rows[0];
+    const r=(await db.query('SELECT id,title FROM public.app_roles WHERE id=$1',[roleId])).rows[0];
+    if(!u||!r){await db.query('ROLLBACK');return res.status(404).json({success:false,message:'Пользователь или роль не найдены'});}
+    if(String(u.role_id)!==String(r.id)){
+      await db.query('UPDATE public.users SET role_id=$1 WHERE id=$2',[r.id,u.id]);
+      await db.query(`INSERT INTO public.app_role_history(user_id,user_login,old_role_id,new_role_id,changed_by)
+        VALUES($1,$2,$3,$4,$5)`,[u.id,u.login,u.role_id,r.id,actor.login]);
+    }
+    await db.query('COMMIT');
+    res.json({success:true,row:{id:u.id,role_id:r.id,role_name:r.title}});
+  } catch(e) {
+    if(db)try{await db.query('ROLLBACK');}catch(_){}
+    console.error('unified role assign',e);res.status(500).json({success:false,message:'Не удалось сохранить роль'});
+  } finally {if(db)db.release();}
+});
+
+app.get('/unified-roles/history', async(req,res)=>{
+  try {
+    if(!await unifiedRolesAdmin(req,res))return;
+    const userId=String(req.query.user_id||'');
+    if(!/^[1-9][0-9]{0,17}$/.test(userId))return res.status(400).json({success:false,message:'Некорректный пользователь'});
+    const q=await pool.query(`SELECT h.changed_at,h.changed_by,o.title AS old_role,n.title AS new_role
+      FROM public.app_role_history h LEFT JOIN public.app_roles o ON o.id=h.old_role_id
+      JOIN public.app_roles n ON n.id=h.new_role_id
+      WHERE h.user_id=$1 ORDER BY h.changed_at DESC,h.id DESC`,[userId]);
+    res.set('Cache-Control','no-store').json({success:true,rows:q.rows});
+  }catch(e){console.error('unified role history',e);res.status(500).json({success:false,message:'Ошибка истории'});}
+});
+
 app.listen(PORT, () => console.log("Server started on port " + PORT));
