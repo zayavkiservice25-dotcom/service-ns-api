@@ -22228,12 +22228,8 @@ if(['hrInputLoadTemplate','getTimeSheetData','hrGeneralLoadV1','hrSetupGetApprov
 const hr=()=>{if(l!=='h_r')hrSqlFail('Только HR',403)};const owner=()=>{if(!t||!hrSqlOwner(t,l))hrSqlFail('Нет доступа к табелю',403)};const visible=async()=>{if(!t)hrSqlFail('Табель не найден',404);let x=await hrSqlDoc(db,t,m,d,l);if(!hrSqlVisible(t,x,l,refs.logins))hrSqlFail('Нет доступа',403);return x;};const writable=()=>{if(responsibleBlocked)hrSqlFail('Заполнение этого табеля заблокировано отделом кадров',403);if(d&&!['Черновик','Возвращено'].includes(d.status))hrSqlFail('Табель закрыт согласованием');};
 // Индивидуальная блокировка шаблона; операции сериализованы advisory lock.
 const responsibleBlocked=!!t?.input_blocked&&l!=='h_r';
-// HR может исправлять отметки на своём этапе, до согласования отделом кадров.
-const hrMayCorrect=async()=>{
- if(l!=='h_r'||!d||d.status!=='На согласовании')return false;
- const x=await hrSqlDoc(db,t,m,d,l);
- return x.step===1&&x.can_act===true;
-};
+// Исключение только для декабря 2026: HR может исправлять табель до окончательного утверждения.
+const hrMayCorrect=async()=>l==='h_r'&&m==='2026-12'&&d?.status==='На согласовании';
 
 const pub=x=>({id:x.id,name:x.name,object:x.object,legal_entity:x.legal_entity,group_name:x.group_name,td_type:x.td_type,responsible_login:x.responsible_login,employee_count:x.employee_count,approvers:x.approvers,active:'Да',input_blocked:x.input_blocked===true});
 if(op==='hrInputControlGet'){hr();if(!t)hrSqlFail('Шаблон не найден',404);out={ok:true,blocked:t.input_blocked===true};}
