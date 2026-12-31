@@ -8982,6 +8982,14 @@ app.post("/request-items-paid-bulk", async (req, res) => {
         return res.status(403).json({success:false, error:"Мадина может ставить только Оплачено = Да"});
       }
     }
+    if (loginNorm === "a_zaitova") {
+      if (!(await getAuthenticatedFtUserOrLogin(req, loginNorm, client))) {
+        return res.status(401).json({success:false, error:"Войдите заново в Service NS"});
+      }
+      if (paidValue !== "Да") {
+        return res.status(403).json({success:false, error:"Заитова может ставить только Оплачено = Да"});
+      }
+    }
     const canPay = ["k_arailym", "s_zhasulan", "i_madina", "b_erkin", "a_zaitova", "admin"].includes(loginNorm);
     if (!canPay) return res.status(403).json({ success:false, error:"Нет прав ставить Оплачено" });
 
@@ -9013,6 +9021,7 @@ app.post("/request-items-paid-bulk", async (req, res) => {
       const legalEntity = String(row.legal_entity || "").replace(/\s+/g, " ").trim();
       if (loginNorm === "s_zhasulan") return !ZHASULAN_DIVISIONS.has(legalEntity);
       if (loginNorm === "i_madina") return !isMadinaRegistryEntity(legalEntity);
+      if (loginNorm === "a_zaitova") return normalizeRegistryEntity(legalEntity) !== "нұр орда құрылыс";
       if (loginNorm === "k_arailym") return false; // Арай видит и обрабатывает все дивизионы
       return false;
     });
@@ -9090,7 +9099,7 @@ app.post("/request-items-paid-bulk", async (req, res) => {
         `, [ownIds, paidValue]);
       }
     } else {
-      // Жасулан, админ и Беркин меняют финальный столбец «Оплачено».
+      // Операторы с разрешением меняют финальный столбец «Оплачено».
       await client.query(`
         INSERT INTO public.zvk_pay (zvk_row_id, is_paid, pay_time)
         SELECT x,
